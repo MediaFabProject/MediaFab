@@ -25,11 +25,11 @@ import {
 import {
     MultiModeCaptureOwnership,
     hasRequiredProtectedHeaders,
-    isCrunchyrollProtectedManifest,
     mergeCaptureHeaders,
     prepareManifestForDispatch,
 } from '../multi-mode/capture-state.mjs';
 import { discoverProviderCatalog, getRegisteredProviderIds } from '../multi-mode/providers/registry.mjs';
+import { discoverNetflixCatalog, netflixAdapter } from '../multi-mode/providers/netflix.mjs';
 import { crunchyrollAdapter, discoverCrunchyrollCatalog } from '../multi-mode/providers/crunchyroll.mjs';
 import { disneyPlusAdapter, discoverDisneyPlusCatalog } from '../multi-mode/providers/disneyplus.mjs';
 import { discoverHBOMaxCatalog, hboMaxAdapter } from '../multi-mode/providers/hbo-max.mjs';
@@ -42,22 +42,36 @@ import {
     resolveLPMAEGDetailLink,
     resolveMMEDetailLink,
 } from '../panel/metadata-links.mjs';
-import { buildNormalMediaCommand, quoteCommandValue } from '../panel/command-builder.mjs';
+import { applyPreferredSubtitleLanguage, buildNormalMediaCommand, quoteCommandValue } from '../panel/command-builder.mjs';
 import { createSubtitleRetentionCommand, getSelectedSubtitleLanguage } from '../panel/command-builder.mjs';
 import {
     buildParamountPlusArguments,
     getParamountPlusPageTitle,
     isParamountPlusPage,
 } from '../multi-mode/paramountplus-settings.mjs';
+import {
+    DEFAULT_NETFLIX_SETTINGS,
+    buildNetflixArguments,
+    buildNetflixServiceArguments,
+    getNetflixPageTitle,
+    isNetflixPage,
+} from '../multi-mode/netflix-settings.mjs';
 
 const contentScriptSource = readFileSync(new URL('../content_script.js', import.meta.url), 'utf8');
+const messageProxySource = readFileSync(new URL('../message_proxy.js', import.meta.url), 'utf8');
+const queuePageSource = readFileSync(new URL('../multi-mode/multi-mode.js', import.meta.url), 'utf8');
+const backgroundSource = readFileSync(new URL('../background.js', import.meta.url), 'utf8');
+const hboMaxAdapterSource = readFileSync(new URL('../multi-mode/providers/hbo-max.mjs', import.meta.url), 'utf8');
 
 test('defaults mirror the requested visible Queue Mode media preferences', () => {
     const settings = normalizeMultiModeSettings();
     assert.equal(settings.container, 'mkv');
     assert.equal(settings.videoMode, '1080');
     assert.equal(settings.audioMode, 'best');
+    assert.equal(settings.preferredAudioLanguage, 'en');
     assert.equal(settings.subtitleMode, 'all');
+    assert.equal(settings.preferredSubtitleLanguage, 'en');
+    assert.equal(settings.onlyPreferredSubtitleLanguage, true);
     assert.equal(settings.useShakaPackager, true);
     assert.equal(settings.externalSubtitles, true);
     assert.equal(settings.keepDownloaderLog, false);
@@ -71,13 +85,56 @@ test('defaults mirror the requested visible Queue Mode media preferences', () =>
     assert.equal('filenameTemplate' in settings, false);
     assert.deepEqual(buildDownloaderArguments(settings), [
         '-M', 'format=mkv', '--no-log', '-sv', 'res=1920*:for=best',
-        '-sa', 'best', '-ss', 'all',
+        '-sa', 'lang=^en(-.*)?$:for=best', '-ss', 'lang=^en(-.*)?$:for=best',
     ]);
-    assert.deepEqual(buildDownloaderArguments({ ...settings, subtitleMode: 'english' }), [
+    assert.deepEqual(buildDownloaderArguments({ ...settings, preferredSubtitleLanguage: 'fr' }), [
         '-M', 'format=mkv', '--no-log', '-sv', 'res=1920*:for=best',
-        '-sa', 'best', '-ss', 'lang=en:for=best',
+        '-sa', 'lang=^en(-.*)?$:for=best', '-ss', 'lang=^fr(-.*)?$:for=best',
+    ]);
+    assert.deepEqual(buildDownloaderArguments({ ...settings, onlyPreferredSubtitleLanguage: false }), [
+        '-M', 'format=mkv', '--no-log', '-sv', 'res=1920*:for=best',
+        '-sa', 'lang=^en(-.*)?$:for=best', '-ss', 'all',
+    ]);
+    assert.deepEqual(buildDownloaderArguments({ ...settings, preferredAudioLanguage: 'fr' }), [
+        '-M', 'format=mkv', '--no-log', '-sv', 'res=1920*:for=best',
+        '-sa', 'lang=^fr(-.*)?$:for=best', '-ss', 'lang=^en(-.*)?$:for=best',
     ]);
     assert.match(formatDownloaderArgumentPreview(settings), /^--use-shaka-packager /);
+});
+
+test('normal preferred subtitle control replaces conflicting selectors and matches English variants', () => {
+    const rewritten = applyPreferredSubtitleLanguage(
+        '-M format=mkv -ss all -ds all --save-dir /tmp/DisneyPlus',
+        'en',
+        true,
+    );
+    assert.match(rewritten, /-ss "lang=\^en\(-\.\*\)\?\\\$:for=best"/);
+    assert.doesNotMatch(rewritten, /-ss all|-ds all/);
+    assert.equal(applyPreferredSubtitleLanguage('-M format=mkv -ss all', 'en', false), '-M format=mkv -ss all');
+    assert.equal(getSelectedSubtitleLanguage(rewritten), 'en');
+});
+
+test('normal downloads stage temporary work locally and resolve only their own marked output', () => {
+    const command = buildNormalMediaCommand({
+        metadata: {
+            url: 'https://cdn.example.test/manifest.mpd',
+            headers: {},
+            subtitles: [],
+            isPublicMedia: false,
+            pageUrl: 'https://www.disneyplus.com/play/ad5f6c58-8513-4de1-8420-350ce867ffdd',
+        },
+        metadataGetterType: 'mme',
+        metadataGetterConfig: {
+            enabled: true,
+            detailLink: 'https://www.disneyplus.com/browse/entity-example',
+            projectFolder: '/tmp/MME',
+        },
+        outputDirectory: '/Volumes/Media/DisneyPlus',
+    });
+    assert.match(command, /mktemp -d "\$\{TMPDIR:-\/tmp\}\/mediafab-download\.XXXXXX"/);
+    assert.match(command, /--tmp-dir "\$mediafab_temp_dir"/);
+    assert.match(command, /mediafab_marker_files/);
+    assert.match(command, /mediafab_download_marker:t/);
 });
 
 test('MediaFab Queue Mode Companion settings are normalized without changing downloader options', () => {
@@ -390,6 +447,7 @@ test('normal Disney English subtitle arguments keep only English captured playli
             headers: {},
             subtitles: [
                 { url: 'https://media.dssott.com/subtitles/en/master.m3u8', language: 'en-US', playlist: true },
+                { url: 'https://media.dssott.com/subtitles/en-gb/master.m3u8', language: 'en-GB', playlist: true },
                 { url: 'https://media.dssott.com/subtitles/da/master.m3u8', language: 'da', playlist: true },
                 { url: 'https://media.dssott.com/subtitles/fr/master.m3u8', language: 'fr-FR', playlist: true },
             ],
@@ -400,6 +458,7 @@ test('normal Disney English subtitle arguments keep only English captured playli
     });
 
     assert.match(command, /subtitles\/en\/master\.m3u8/);
+    assert.match(command, /subtitles\/en-gb\/master\.m3u8/);
     assert.doesNotMatch(command, /subtitles\/da\/master\.m3u8/);
     assert.doesNotMatch(command, /subtitles\/fr\/master\.m3u8/);
     assert.match(command, /en\.srt/);
@@ -452,6 +511,27 @@ test('Crunchyroll corrects a detected audio and video timeline offset before met
     assert.doesNotMatch(generic, /mediafab_video_offset|\.mediafab-sync/);
 });
 
+test('Crunchyroll downloads the exact browser-observed authenticated manifest', () => {
+    const manifestUrl = 'https://www.crunchyroll.com/playback/v2/manifest/GTEST/static/exampleenus/0/en-US/dash/manifest.mpd?playbackGuid=one';
+    const command = buildNormalMediaCommand({
+        metadata: {
+            url: manifestUrl,
+            headers: { Authorization: 'Bearer current-account' },
+            subtitles: [],
+            isPublicMedia: false,
+            pageUrl: 'https://www.crunchyroll.com/watch/GTEST/example',
+        },
+        keyString: '--key kid:key',
+        metadataGetterConfig: { enabled: false },
+        outputDirectory: '/tmp/Crunchyroll',
+    });
+
+    assert.match(command, /N_m3u8DL-RE "https:\/\/www\.crunchyroll\.com\/playback\/v2\/manifest\/GTEST\/static\/exampleenus\/0\/en-US\/dash\/manifest\.mpd\?playbackGuid=one"/);
+    assert.match(command, /-H "Authorization: Bearer current-account"/);
+    assert.doesNotMatch(command, /mediafab_manifest_file|\/usr\/bin\/base64 -D|--base-url|--append-url-params/);
+    assert.match(command, /mediafab_video_offset/);
+});
+
 test('Queue Mode sends each capture through the shared normal command builder', () => {
     const watchUrl = 'https://www.crunchyroll.com/watch/GE00362091ENUS/episode-three';
     const catalog = createManualLinkCatalog([{
@@ -488,7 +568,8 @@ test('Queue Mode sends each capture through the shared normal command builder', 
         executableName: 'N_m3u8DL-RE',
         useSingleQuotes: false,
     });
-    assert.match(command, /N_m3u8DL-RE "https:\/\/www\.crunchyroll\.com\/playback/);
+    assert.match(command, /N_m3u8DL-RE "https:\/\/www\.crunchyroll\.com\/playback\/v2\/manifest\/GE00362091ENUS\/cenc\/dash\/manifest\.mpd"/);
+    assert.doesNotMatch(command, /mediafab_manifest_file|\/usr\/bin\/base64 -D/);
     assert.match(command, /-H "Authorization: Bearer fresh"/);
     assert.match(command, /--key aa:bb --key cc:dd --use-shaka-packager/);
     assert.match(command, /-M format=mkv --no-log/);
@@ -590,6 +671,29 @@ test('Crunchyroll Queue runs normally when the selected episode does not exist',
     assert.equal(existsSync(marker), true);
 });
 
+test('Crunchyroll Queue skips an organized episode only inside the matching series root', () => {
+    const folder = mkdtempSync(path.join(tmpdir(), 'mediafab-existing-organized-crunchyroll-'));
+    const matching = path.join(folder, 'May I Ask for One Final Thing (2025)', 'S01');
+    const unrelated = path.join(folder, 'Another Show (2025)', 'S01');
+    mkdirSync(matching, { recursive: true });
+    mkdirSync(unrelated, { recursive: true });
+    writeFileSync(path.join(unrelated, 'S01E01 Another Show - Beginning.mkv'), 'unrelated');
+    writeFileSync(path.join(matching, 'S01E01 May I Ask for One Final Thing - Episode.mkv'), 'existing');
+    const marker = path.join(folder, 'downloader-ran');
+    const command = createCrunchyrollExistingEpisodeGuard({
+        provider: 'crunchyroll',
+        playbackUrl: 'https://www.crunchyroll.com/watch/GE00362087ENUS/episode',
+        seriesTitle: 'May I Ask for One Final Thing?',
+        seasonNumber: 1,
+        episodeNumber: 1,
+        outputDirectory: folder,
+    }, `touch ${quoteShellArgument(marker)}`);
+
+    const output = execFileSync('/bin/zsh', ['-c', command], { encoding: 'utf8' });
+    assert.match(output, /May I Ask for One Final Thing \(2025\).*S01E01/);
+    assert.equal(existsSync(marker), false);
+});
+
 test('a stale S01E01 from another show is never claimed without the Disney episode UUID', () => {
     const folder = mkdtempSync(path.join(tmpdir(), 'mediafab-existing-disney-episode-'));
     const episodeFolder = path.join(folder, 'Bluey Tunes (2026)', 'S01');
@@ -653,6 +757,22 @@ test('Disney+ ignores individual VTT segments and captures subtitle playlists in
     assert.match(contentScriptSource, /subtitlePlaylistPattern/);
     assert.match(contentScriptSource, /TYPE=SUBTITLES/);
     assert.match(contentScriptSource, /playlist: isSubtitlePlaylistUrl\(resolvedUrl\)/);
+});
+
+test('Disney+ resolves a play UUID only through a provider-confirmed matching entity URL', () => {
+    assert.match(contentScriptSource, /resolveDisneySameIdentityMetadataLink/);
+    assert.match(contentScriptSource, /https:\/\/www\.disneyplus\.com\/browse\/entity-\$\{normalizedId\}/);
+    assert.match(contentScriptSource, /link\[rel="canonical"\]/);
+    assert.match(contentScriptSource, /meta\[property="og:url"\]/);
+    assert.match(contentScriptSource, /advertised\.includes\(expected\) \? expected : ''/);
+    assert.match(contentScriptSource, /emitDisneyMetadataLink = async/);
+});
+
+test('Crunchyroll observes page manifests without racing a second programme recovery request', () => {
+    assert.doesNotMatch(contentScriptSource, /recoverCrunchyrollProgrammeInPage|crunchyrollProgrammeCandidates/);
+    assert.doesNotMatch(contentScriptSource, /crunchyrollManifestBodyBase64|manifestRequestHeaders/);
+    assert.match(contentScriptSource, /psshValues: getManifestPsshValues\((?:body|text)\)/);
+    assert.match(contentScriptSource, /mediaFabRequestHeaders\[name\] = String\(value\)/);
 });
 
 test('a captured HLS subtitle playlist is merged into one complete SRT', () => {
@@ -811,6 +931,33 @@ test('capture ownership isolates tabs and rejects late navigation cleanup', () =
     assert.equal(ownership.release(7, 'nav-a'), true);
 });
 
+test('HBO Max preserves one queued navigation while its bumper capture identity rotates', () => {
+    const ownership = new MultiModeCaptureOwnership(() => 1000);
+    const state = ownership.register({
+        tabId: 27,
+        jobId: 'max-job',
+        navigationId: 'max-navigation',
+        pageUrl: 'https://play.hbomax.com/video/watch/11111111-1111-4111-8111-111111111111',
+        provider: 'max',
+    });
+    ownership.arm(27, state.pageUrl);
+    ownership.recordCaptureIdentity(27, 'bumper-capture');
+    ownership.recordManifest(27, {
+        type: 'DASH',
+        url: 'https://media.h264.io/current/dash.mpd',
+        capturedAtMs: 1000,
+    });
+    ownership.markProtected(27);
+    state.protectedResult = { keys: [{ kid: 'aa', k: 'bb' }], pssh: 'programme-pssh' };
+
+    ownership.recordCaptureIdentity(27, 'programme-capture');
+
+    assert.equal(state.captureId, 'programme-capture');
+    assert.equal(state.protected, true);
+    assert.equal(state.manifests.size, 1);
+    assert.deepEqual(state.protectedResult.keys, [{ kid: 'aa', k: 'bb' }]);
+});
+
 test('subtitles observed after launch are marked as late job updates', () => {
     const ownership = new MultiModeCaptureOwnership(() => 1000);
     ownership.register({ tabId: 2, jobId: 'job', navigationId: 'nav', pageUrl: 'https://example.test' });
@@ -841,17 +988,19 @@ test('protected capture keys are paired only with a manifest carrying the same P
     ownership.arm(13, 'https://www.crunchyroll.com/watch/TEST');
     ownership.markProtected(13);
     ownership.recordManifest(13, {
-        type: 'DASH', url: 'https://www.crunchyroll.com/playback/old/cenc/manifest.mpd',
-        psshValues: ['old-pssh'], headers: { Authorization: 'old', Cookie: 'old', Referer: 'https://www.crunchyroll.com/watch/TEST' },
+        type: 'DASH', url: 'https://www.crunchyroll.com/playback/v2/manifest/TEST/old/cenc/dash/manifest.mpd',
+        psshValues: ['old-pssh'], manifestBodyBase64: 'PE1QRC8+',
+        headers: { Authorization: 'old', Cookie: 'old', Referer: 'https://www.crunchyroll.com/watch/TEST' },
     });
     ownership.recordManifest(13, {
-        type: 'DASH', url: 'https://www.crunchyroll.com/playback/current/cenc/manifest.mpd',
-        psshValues: ['current-pssh'], headers: { Authorization: 'current', Cookie: 'current', Referer: 'https://www.crunchyroll.com/watch/TEST' },
+        type: 'DASH', url: 'https://www.crunchyroll.com/playback/v2/manifest/TEST/current/cenc/dash/manifest.mpd',
+        psshValues: ['current-pssh'], manifestBodyBase64: 'PE1QRC8+',
+        headers: { Authorization: 'current', Cookie: 'current', Referer: 'https://www.crunchyroll.com/watch/TEST' },
     });
     const ready = ownership.createReadyCapture(13, {
         keys: [{ kid: 'aa', k: 'bb' }], pssh: 'current-pssh',
     });
-    assert.equal(ready.capture.manifest.url, 'https://www.crunchyroll.com/playback/current/cenc/manifest.mpd');
+    assert.equal(ready.capture.manifest.url, 'https://www.crunchyroll.com/playback/v2/manifest/TEST/current/cenc/dash/manifest.mpd');
 
     const mismatch = new MultiModeCaptureOwnership(() => 1000);
     mismatch.register({ tabId: 14, jobId: 'job', navigationId: 'nav', pageUrl: 'https://example.test/watch' });
@@ -871,14 +1020,42 @@ test('protected captures cannot launch without a usable content key', () => {
     assert.equal(ownership.get(5).readySent, false);
 });
 
-test('Crunchyroll cenc manifests are identified before the public-media timer can win', () => {
-    assert.equal(isCrunchyrollProtectedManifest(
-        'https://www.crunchyroll.com/playback/v2/manifest/GE00362091ENUS/static/title/enus/cenc/dash/manifest.mpd',
-    ), true);
-    assert.equal(isCrunchyrollProtectedManifest(
-        'https://www.crunchyroll.com/playback/v2/manifest/GE00362091ENUS/static/title/enus/clear/hls/master.m3u8',
-    ), false);
-    assert.equal(isCrunchyrollProtectedManifest('https://cdn.example.test/cenc/manifest.mpd'), false);
+test('HBO Max Queue Mode cannot dispatch its clear bumper before protected keys arrive', () => {
+    const ownership = new MultiModeCaptureOwnership(() => 1000);
+    ownership.register({
+        tabId: 15,
+        jobId: 'max-job',
+        navigationId: 'max-nav',
+        pageUrl: 'https://play.hbomax.com/video/watch/11111111-1111-1111-1111-111111111111',
+        provider: 'max',
+    });
+    ownership.arm(15, 'https://play.hbomax.com/video/watch/11111111-1111-1111-1111-111111111111');
+    ownership.recordManifest(15, { type: 'DASH', url: 'https://bumper.example.test/manifest.mpd' });
+    assert.equal(ownership.createReadyCapture(15), null);
+    ownership.markProtected(15);
+    assert.equal(ownership.createReadyCapture(15), null);
+});
+
+test('Crunchyroll Queue Mode cannot dispatch an exact manifest before protected keys arrive', () => {
+    const watchUrl = 'https://www.crunchyroll.com/watch/G7PU4Q194/big-fish--begonia';
+    const ownership = new MultiModeCaptureOwnership(() => 1000);
+    ownership.register({
+        tabId: 17,
+        jobId: 'crunchyroll-job',
+        navigationId: 'crunchyroll-nav',
+        pageUrl: watchUrl,
+        provider: 'crunchyroll',
+    });
+    ownership.arm(17, watchUrl);
+    ownership.recordManifest(17, {
+        type: 'DASH',
+        url: 'https://www.crunchyroll.com/playback/v2/manifest/G7PU4Q194/static/id/1/clean/dash/manifest.mpd',
+        headers: { Authorization: 'Bearer token', Cookie: 'session', Referer: watchUrl },
+    });
+    assert.equal(ownership.createReadyCapture(17), null);
+    ownership.markProtected(17);
+    assert.equal(ownership.createReadyCapture(17, { keys: [] }), null);
+    assert.ok(ownership.createReadyCapture(17, { keys: [{ kid: 'aa', k: 'bb' }] }));
 });
 
 test('manifest retries accumulate newer headers without losing earlier values', () => {
@@ -895,7 +1072,7 @@ test('Crunchyroll dispatch uses the exact watch page as Referer and requires com
     const watchUrl = 'https://www.crunchyroll.com/watch/GE00362091ENUS/episode-title';
     const manifest = {
         type: 'DASH',
-        url: 'https://www.crunchyroll.com/playback/v2/manifest/GE00362091ENUS/manifest.mpd?token=fresh',
+        url: 'https://www.crunchyroll.com/playback/v2/manifest/GE00362091ENUS/static/title/enus/cenc/dash/manifest.mpd?token=fresh',
         headers: { Authorization: 'Bearer fresh', Cookie: 'session=one' },
     };
     assert.equal(hasRequiredProtectedHeaders(manifest, watchUrl), false);
@@ -913,6 +1090,22 @@ test('Crunchyroll dispatch uses the exact watch page as Referer and requires com
     assert.deepEqual(ready.capture.keys, [{ kid: 'aa', k: 'bb' }]);
 });
 
+test('Crunchyroll protected capture keeps the exact clean-labelled manifest observed by the browser', () => {
+    const watchUrl = 'https://www.crunchyroll.com/watch/G7PU4Q194/big-fish--begonia';
+    const ownership = new MultiModeCaptureOwnership(() => 1000);
+    ownership.register({ tabId: 16, jobId: 'job', navigationId: 'nav', pageUrl: watchUrl });
+    ownership.arm(16, watchUrl);
+    ownership.markProtected(16);
+    ownership.recordManifest(16, {
+        type: 'DASH',
+        url: 'https://www.crunchyroll.com/playback/v2/manifest/G7PU4Q194/static/e00020827a00305963enus/1/clean/dash/manifest.mpd',
+        headers: { Authorization: 'Bearer fresh', Cookie: 'session', Referer: watchUrl },
+    });
+    const ready = ownership.createReadyCapture(16, { keys: [{ kid: 'aa', k: 'bb' }] });
+    assert.match(ready.capture.manifest.url, /\/1\/clean\/dash\/manifest\.mpd$/);
+    assert.deepEqual(ready.capture.keys, [{ kid: 'aa', k: 'bb' }]);
+});
+
 test('a registered capture ignores stale requests until the new navigation begins', () => {
     const ownership = new MultiModeCaptureOwnership(() => 1000);
     ownership.register({ tabId: 4, jobId: 'new-job', navigationId: 'new-nav', pageUrl: 'https://example.test/new' });
@@ -920,6 +1113,38 @@ test('a registered capture ignores stale requests until the new navigation begin
     ownership.arm(4, 'https://example.test/new');
     ownership.recordManifest(4, { type: 'DASH', url: 'https://cdn.test/new.mpd' });
     assert.equal(ownership.bestManifest(4).url, 'https://cdn.test/new.mpd');
+});
+
+test('a Queue capture rejects a signed manifest observed before the current navigation was armed', () => {
+    let now = 1000;
+    const ownership = new MultiModeCaptureOwnership(() => now);
+    ownership.register({
+        tabId: 24,
+        jobId: 'fresh-job',
+        navigationId: 'fresh-navigation',
+        pageUrl: 'https://www.crunchyroll.com/watch/FRESH/episode',
+        provider: 'crunchyroll',
+    });
+    now = 2000;
+    ownership.arm(24, 'https://www.crunchyroll.com/watch/FRESH/episode');
+    ownership.recordManifest(24, {
+        type: 'DASH',
+        url: 'https://www.crunchyroll.com/playback/v2/manifest/FRESH/stale/cenc/dash/manifest.mpd',
+        capturedAtMs: 1500,
+        headers: { Authorization: 'stale', Cookie: 'stale', Referer: 'https://www.crunchyroll.com/watch/FRESH/episode' },
+    });
+    ownership.markProtected(24);
+    assert.equal(ownership.createReadyCapture(24, { keys: [{ kid: 'aa', k: 'bb' }] }), null);
+
+    now = 2100;
+    ownership.recordManifest(24, {
+        type: 'DASH',
+        url: 'https://www.crunchyroll.com/playback/v2/manifest/FRESH/current/cenc/dash/manifest.mpd',
+        capturedAtMs: 2050,
+        headers: { Authorization: 'fresh', Cookie: 'fresh', Referer: 'https://www.crunchyroll.com/watch/FRESH/episode' },
+    });
+    const ready = ownership.createReadyCapture(24, { keys: [{ kid: 'aa', k: 'bb' }] });
+    assert.match(ready.capture.manifest.url, /\/current\/cenc\/dash\/manifest\.mpd$/);
 });
 
 test('automatic providers keep catalogue discovery inside the extension', async () => {
@@ -930,6 +1155,7 @@ test('automatic providers keep catalogue discovery inside the extension', async 
         'disneyplus',
         'max',
         'pbs-kids',
+        'netflix',
         'paramountplus',
     ]);
     const adapterSource = readFileSync(new URL('../multi-mode/providers/crunchyroll.mjs', import.meta.url), 'utf8');
@@ -939,10 +1165,366 @@ test('automatic providers keep catalogue discovery inside the extension', async 
     assert.equal(crunchyrollAdapter.matches(new URL('https://www.crunchyroll.com/en-gb/series/GTEST')), true);
     assert.equal(disneyPlusAdapter.matches(new URL('https://www.disneyplus.com/browse/entity-2e025d27-260e-48ce-a038-c87707de8e9e')), true);
     assert.equal(hboMaxAdapter.matches(new URL('https://www.hbomax.com/show/9f4a2d0c-1111-4222-8333-abcdefabcdef')), true);
+    assert.equal(hboMaxAdapter.matches(new URL('https://play.hbomax.com/video/watch/11111111-1111-4111-8111-111111111111')), true);
     assert.equal(bbcIPlayerAdapter.matches(new URL('https://www.bbc.co.uk/iplayer/episodes/b006m8dq')), true);
     assert.equal(pbsKidsAdapter.matches(new URL('https://pbskids.org/videos/wild-kratts')), true);
     assert.equal(pbsKidsAdapter.matches(new URL('https://pbskids.org/videos/playlist/wild-kratts-full-episodes/1385807')), true);
     assert.equal(pbsKidsAdapter.matches(new URL('https://pbskids.org/videos/watch/wild-kratts-full-episodes/1385807/duck-duck-loon/2756856')), true);
+});
+
+test('Netflix settings keep common options before NF and service options after NF', () => {
+    const arguments_ = buildNetflixArguments({ quality: '1080', subtitleLanguage: 'en' });
+    assert.deepEqual(arguments_.slice(0, 4), ['--quality', '1080', '--range', 'SDR']);
+    assert.deepEqual(arguments_.slice(arguments_.indexOf('--lang'), arguments_.indexOf('--lang') + 2), [
+        '--lang', 'orig,en',
+    ]);
+    assert.equal(DEFAULT_NETFLIX_SETTINGS.language, 'orig,en');
+    assert.match(buildNetflixArguments({ language: 'orig' }).join(' '), /--lang orig,en(?: |$)/);
+    assert.deepEqual(buildNetflixServiceArguments({
+        profile: 'main', hydrateTrack: true, highBitrate: true,
+    }), ['--profile', 'main', '--hydrate-track', '--high-bitrate']);
+    assert.equal(isNetflixPage('https://www.netflix.com/title/80100172'), true);
+    assert.equal(isNetflixPage('https://www.netflix.com/watch/80100172'), true);
+    assert.equal(getNetflixPageTitle(
+        'https://www.netflix.com/title/81450803',
+        'Watch maboroshi | Netflix Official Site',
+    ), 'maboroshi');
+});
+
+test('Netflix Queue Mode reads exact episodes from the embedded public GraphQL catalogue', async () => {
+    const graph = {
+        data: {
+            ROOT_QUERY: { videos: { '999': { __ref: 'Show:999' } } },
+            'Show:999': {
+                __typename: 'Show', videoId: '999', title: 'Graph Show', shortSynopsis: 'Summary',
+                seasons: { totalCount: 1, pageInfo: { hasNextPage: false }, edges: [{ node: { __ref: 'Season:1' } }] },
+            },
+            'Season:1': {
+                shortTitle: 'Season 1',
+                episodes: { totalCount: 2, pageInfo: { hasNextPage: false }, edges: [
+                    { node: { __ref: 'Episode:111' } }, { node: { __ref: 'Episode:222' } },
+                ] },
+            },
+            'Episode:111': { videoId: '111', number: 1, title: 'One' },
+            'Episode:222': { videoId: '222', number: 2, title: 'Two' },
+        },
+    };
+    const encoded = JSON.stringify(graph).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const originalFetch = globalThis.fetch;
+    let requestOptions = null;
+    globalThis.fetch = async (_url, options) => {
+        requestOptions = options;
+        return {
+            ok: true,
+            text: async () => `<meta property="og:url" content="https://www.netflix.com/title/999"><script>netflix.reactContext.models.graphql = JSON.parse('${encoded}');</script>`,
+        };
+    };
+    try {
+        const catalog = await discoverNetflixCatalog(new URL('https://www.netflix.com/title/999'));
+        assert.equal(catalog.seriesTitle, 'Graph Show');
+        assert.deepEqual(catalog.seasons[0].episodes.map((episode) => episode.playbackUrl), [
+            'https://www.netflix.com/watch/111', 'https://www.netflix.com/watch/222',
+        ]);
+        assert.equal(requestOptions.credentials, 'omit');
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+function netflixPartialCatalogFixture({ total = 12, unavailable = [], returned = total } = {}) {
+    const showId = '900';
+    const seasonId = '901';
+    const ids = Array.from({ length: total }, (_, index) => String(1001 + index));
+    const firstPageIds = ids.slice(0, 10);
+    const graph = {
+        data: {
+            ROOT_QUERY: { videos: { [showId]: { __ref: `Show:${showId}` } } },
+            [`Show:${showId}`]: {
+                __typename: 'Show', videoId: showId, title: 'Long Netflix Show', shortSynopsis: 'Series summary',
+                seasons: { totalCount: 1, pageInfo: { hasNextPage: false }, edges: [{ node: { __ref: `Season:${seasonId}` } }] },
+            },
+            [`Season:${seasonId}`]: {
+                __typename: 'Season', videoId: seasonId, shortTitle: 'Season 1',
+                episodes: {
+                    totalCount: total,
+                    pageInfo: { hasNextPage: true, endCursor: '' },
+                    edges: firstPageIds.map((id) => ({ node: { __ref: `Episode:${id}` } })),
+                },
+            },
+        },
+    };
+    for (const [index, id] of firstPageIds.entries()) {
+        graph.data[`Episode:${id}`] = {
+            __typename: 'Episode', videoId: id, number: index + 1,
+            title: `Episode ${index + 1}`, shortSynopsis: `Public ${index + 1}`,
+        };
+    }
+    const encoded = JSON.stringify(graph).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const publicPage = [
+        `<meta property="og:url" content="https://www.netflix.com/title/${showId}">`,
+        `<title>Long Netflix Show - Netflix</title><div>${total} Episodes</div>`,
+        `<script>netflix.reactContext.models.graphql = JSON.parse('${encoded}');</script>`,
+    ].join('');
+    const seasonsResponse = {
+        data: {
+            videos: [{
+                videoId: showId,
+                seasons: {
+                    pageInfo: { hasNextPage: false, endCursor: '' },
+                    edges: [{ node: {
+                        videoId: seasonId,
+                        title: 'Season 1',
+                        episodes: { totalCount: total },
+                    } }],
+                },
+            }],
+        },
+    };
+    const episodesResponse = {
+        data: {
+            videos: [{
+                videoId: seasonId,
+                number: 1,
+                episodes: {
+                    pageInfo: { hasNextPage: false, endCursor: '' },
+                    edges: ids.slice(0, returned).map((id, index) => ({ node: {
+                        videoId: id,
+                        number: index + 1,
+                        title: `Episode ${index + 1}`,
+                        contextualSynopsis: { text: `Description ${index + 1}` },
+                        artwork: { url: `https://images.netflix.test/${id}.jpg` },
+                        isAvailable: !unavailable.includes(index + 1),
+                        isPlayable: !unavailable.includes(index + 1),
+                    } })),
+                },
+            }],
+        },
+    };
+    return { showId, seasonId, ids, publicPage, seasonsResponse, episodesResponse };
+}
+
+async function withNetflixMemberFixture(fixture, callback) {
+    const originalFetch = globalThis.fetch;
+    const requests = [];
+    globalThis.fetch = async (url, options = {}) => {
+        requests.push({ url: String(url), options });
+        if (String(url) === 'https://www.netflix.com/graphql') {
+            const body = JSON.parse(options.body);
+            const response = body.operationName === 'PreviewModalEpisodeSelector'
+                ? fixture.seasonsResponse
+                : fixture.episodesResponse;
+            return {
+                ok: true,
+                json: async () => response,
+            };
+        }
+        return { ok: true, text: async () => fixture.publicPage };
+    };
+    try {
+        return await callback(requests);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+}
+
+test('Netflix Queue Mode completes a season containing more than ten provider-confirmed episodes', async () => {
+    const fixture = netflixPartialCatalogFixture({ total: 12 });
+    await withNetflixMemberFixture(fixture, async (requests) => {
+        const catalog = await discoverNetflixCatalog(new URL(`https://www.netflix.com/title/${fixture.showId}`));
+        assert.equal(catalog.seasons[0].episodes.length, 12);
+        const graphqlRequests = requests.filter((request) => request.url === 'https://www.netflix.com/graphql');
+        assert.equal(graphqlRequests.length, 2);
+        assert.equal(graphqlRequests.every((request) => request.options.credentials === 'include'), true);
+        assert.deepEqual(graphqlRequests.map((request) => JSON.parse(request.options.body).operationName), [
+            'PreviewModalEpisodeSelector',
+            'PreviewModalEpisodeSelectorSeasonEpisodes',
+        ]);
+    });
+});
+
+test('Netflix exact watch links resolve their complete parent-series catalogue', async () => {
+    const fixture = netflixPartialCatalogFixture({ total: 12 });
+    await withNetflixMemberFixture(fixture, async () => {
+        const catalog = await discoverNetflixCatalog(new URL(`https://www.netflix.com/watch/${fixture.ids[0]}`));
+        assert.equal(catalog.seriesTitle, 'Long Netflix Show');
+        assert.equal(catalog.selectedEpisode.id, `netflix:${fixture.ids[0]}`);
+        assert.equal(catalog.seasons.flatMap((season) => season.episodes).length, 12);
+    });
+});
+
+test('Netflix Queue Mode excludes provider-confirmed unreleased episodes', async () => {
+    const fixture = netflixPartialCatalogFixture({ total: 13, unavailable: [13] });
+    await withNetflixMemberFixture(fixture, async () => {
+        const catalog = await discoverNetflixCatalog(new URL(`https://www.netflix.com/watch/${fixture.ids[0]}`));
+        const episodes = catalog.seasons.flatMap((season) => season.episodes);
+        assert.equal(episodes.length, 12);
+        assert.equal(episodes.some((episode) => episode.id === `netflix:${fixture.ids[12]}`), false);
+    });
+});
+
+test('Netflix Queue Mode still fails closed for a genuinely incomplete member catalogue', async () => {
+    const fixture = netflixPartialCatalogFixture({ total: 12, returned: 11 });
+    await withNetflixMemberFixture(fixture, async () => {
+        await assert.rejects(
+            discoverNetflixCatalog(new URL(`https://www.netflix.com/watch/${fixture.ids[0]}`)),
+            /will not guess the missing episodes/i,
+        );
+    });
+});
+
+test('Netflix completed catalogues preserve exact IDs, playback URLs, descriptions, and thumbnails', async () => {
+    const fixture = netflixPartialCatalogFixture({ total: 12 });
+    await withNetflixMemberFixture(fixture, async () => {
+        const catalog = await discoverNetflixCatalog(new URL(`https://www.netflix.com/watch/${fixture.ids[0]}`));
+        const last = catalog.seasons[0].episodes.at(-1);
+        assert.deepEqual(last, {
+            id: `netflix:${fixture.ids[11]}`,
+            provider: 'netflix',
+            seasonNumber: 1,
+            episodeNumber: 12,
+            title: 'Episode 12',
+            description: 'Description 12',
+            thumbnailUrl: `https://images.netflix.test/${fixture.ids[11]}.jpg`,
+            playbackUrl: `https://www.netflix.com/watch/${fixture.ids[11]}`,
+            detailUrl: `https://www.netflix.com/title/${fixture.showId}`,
+            sourceUrl: `https://www.netflix.com/watch/${fixture.ids[11]}`,
+            executionMode: 'external-backend',
+            backendId: 'netflix',
+            selected: true,
+        });
+    });
+});
+
+test('Netflix Queue Mode keeps selected exact episodes in one external backend job', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({
+        ok: true,
+        text: async () => `<script type="application/ld+json">${JSON.stringify({
+            '@type': 'TVSeries', name: 'Example Show',
+            containsSeason: [{
+                seasonNumber: 1,
+                episode: [
+                    { '@type': 'TVEpisode', seasonNumber: 1, episodeNumber: 1, name: 'One', url: 'https://www.netflix.com/watch/111' },
+                    { '@type': 'TVEpisode', seasonNumber: 1, episodeNumber: 2, name: 'Two', url: 'https://www.netflix.com/watch/222' },
+                ],
+            }],
+        })}</script>`,
+    });
+    try {
+        const catalog = await discoverNetflixCatalog(new URL('https://www.netflix.com/title/999'));
+        assert.equal(netflixAdapter.matches(new URL('https://www.netflix.com/title/999')), true);
+        assert.deepEqual(catalog.seasons[0].episodes.map((episode) => episode.playbackUrl), [
+            'https://www.netflix.com/watch/111', 'https://www.netflix.com/watch/222',
+        ]);
+        const allJobs = buildBatchJobs(catalog, {
+            ...DEFAULT_MULTI_MODE_SETTINGS,
+            destination: '/tmp/Netflix',
+            netflix: { quality: '1080', subtitleLanguage: 'en', highBitrate: true },
+        });
+        assert.equal(allJobs.length, 1);
+        assert.equal(allJobs[0].seriesTitle, 'Example Show');
+        assert.doesNotMatch(allJobs[0].backendArguments.join(' '), /--wanted/);
+        catalog.seasons[0].episodes[1].selected = false;
+        const [job] = buildBatchJobs(catalog, {
+            ...DEFAULT_MULTI_MODE_SETTINGS,
+            destination: '/tmp/Netflix',
+            netflix: { quality: '1080', subtitleLanguage: 'en', highBitrate: true },
+        });
+        assert.equal(job.backendId, 'netflix');
+        assert.deepEqual(job.backendServiceArguments, ['--high-bitrate']);
+        assert.match(job.backendArguments.join(' '), /--wanted S01E01/);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('HBO Max Queue Mode starts only the exact routed player and never clicks a generic control', () => {
+    assert.match(messageProxySource, /async function activateExactMaxQueuePlayer\(targetUrl\)/);
+    assert.match(messageProxySource, /\^play\\\.hbomax\\\.com\$/);
+    assert.match(messageProxySource, /currentId !== targetId/);
+    const maxBranch = messageProxySource.slice(
+        messageProxySource.indexOf('async function activateExactMaxQueuePlayer'),
+        messageProxySource.indexOf('chrome.runtime.onMessage.addListener'),
+    );
+    assert.match(maxBranch, /control\.video\.play\(\)/);
+    assert.doesNotMatch(maxBranch, /control\.button\.click\(\)/);
+    assert.match(hboMaxAdapterSource, /for \(let attempt = 0; attempt < 60; attempt \+= 1\)/);
+    assert.match(hboMaxAdapterSource, /await delay\(500\)/);
+    assert.match(hboMaxAdapterSource, /playbackUrl: context\.playbackUrl/);
+    assert.match(hboMaxAdapterSource, /target: \{ tabId, allFrames: true \}/);
+    assert.match(hboMaxAdapterSource, /await video\.play\(\)/);
+    assert.match(queuePageSource, /const initialPageUrl = job\.playbackUrl/);
+    const maxQueueStartupBranch = queuePageSource.slice(
+        queuePageSource.indexOf('function requestAutomaticPlayback'),
+        queuePageSource.indexOf('const readyCheck = claimReadyCapture'),
+    );
+    assert.match(maxQueueStartupBranch, /pollMaxReadyCapture\(job, navigationId, tabId\)/);
+    assert.match(maxQueueStartupBranch, /activateProviderPlayback\('max', tabId, \{ playbackUrl: job\.playbackUrl \}\)/);
+    assert.match(maxQueueStartupBranch, /Waiting through the HBO Max opening bumper/);
+    assert.doesNotMatch(maxQueueStartupBranch, /chrome\.tabs\.reload|control\.button\.click/);
+    assert.doesNotMatch(queuePageSource, /job\.provider === 'amazon-prime' \|\| job\.provider === 'max' \|\| job\.provider === 'crunchyroll'/);
+    assert.match(queuePageSource, /Waiting for HBO Max player startup and opening bumper/);
+    assert.match(queuePageSource, /Reloading the same Crunchyroll episode/);
+    assert.match(queuePageSource, /Max's exact player URL produces its protected command without a[\s\S]*?navigation retry/);
+    assert.match(queuePageSource, /isMaxQueueJob\(job\)[\s\S]{0,80}message\.stage === 'command-ready'/);
+    assert.match(queuePageSource, /message\.readyCapture\?\.capture[\s\S]*?handleCaptureReady\(\{[\s\S]*?jobId: message\.jobId,[\s\S]*?navigationId: message\.navigationId,[\s\S]*?capture: message\.readyCapture\.capture/);
+    assert.match(queuePageSource, /function renderQueueWithoutBlockingLaunch\(\)[\s\S]*?try \{[\s\S]*?renderQueue\(\)[\s\S]*?catch/);
+    assert.match(queuePageSource, /Dispatching sparkled command to MediaFab Companion'[\s\S]*?renderQueueWithoutBlockingLaunch\(\)[\s\S]*?companion\.request\('launch_job'/);
+    const commandReadyBranch = queuePageSource.slice(
+        queuePageSource.indexOf("if (isMaxQueueJob(job) && message.stage === 'command-ready')"),
+        queuePageSource.indexOf('\n    }\n}', queuePageSource.indexOf("if (isMaxQueueJob(job) && message.stage === 'command-ready')")) + 6,
+    );
+    assert.match(commandReadyBranch, /clearCaptureTimers\(\)/);
+    assert.match(commandReadyBranch, /claimReadyCapture\(job, message\.navigationId, tabId\)/);
+    assert.match(commandReadyBranch, /if \(!claimed[\s\S]*?pollMaxReadyCapture\(job, message\.navigationId, tabId, 100\)/);
+    assert.match(queuePageSource, /function pollMaxReadyCapture\(job, navigationId, tabId, delayMs = 0\)/);
+    assert.match(queuePageSource, /pollMaxReadyCapture\(job, navigationId, tabId, 500\)/);
+    assert.match(queuePageSource, /job\.status = 'launching';[\s\S]{0,120}Dispatching sparkled command to MediaFab Companion/);
+    assert.match(queuePageSource, /const firstMaxSparkledCommand = matchingActiveCapture && isMaxQueueJob\(job\)/);
+    assert.match(queuePageSource, /\|\| \(job\.status !== 'capturing' && !firstMaxSparkledCommand\)/);
+    assert.match(queuePageSource, /activeCapture\.launchStarted = true;[\s\S]*?companion\.request\('launch_job'/);
+    assert.match(backgroundSource, /const isCurrentMaxQueueLog = state\.provider === 'max'/);
+    assert.match(backgroundSource, /function protectedLogCapturedAtMs\(log\)/);
+    assert.match(backgroundSource, /capturedAtMs: Date\.now\(\)/);
+    assert.match(backgroundSource, /protectedLogCapturedAtMs\(currentLog\) >= Number\(state\.armedAtMs/);
+    assert.match(backgroundSource, /selectMaxManifestForKeys\(currentLog\.manifests \|\| \[\], currentLog\.keys \|\| \[\]\)/);
+    assert.match(backgroundSource, /captureState\.provider === 'max' && log\.tabId === captureTabId/);
+    assert.match(backgroundSource, /case "MULTI_MODE_BEGIN_CAPTURE":[\s\S]*?multiModeCaptures\.register\([\s\S]*?multiModeCaptures\.arm\(captureTabId, message\.pageUrl\)/);
+    assert.match(backgroundSource, /recordProviderCaptureStage\(tabId, 'command-ready', null, ready\)/);
+    assert.match(backgroundSource, /function dispatchFirstMaxSparkledCapture\(tabId, log\)/);
+    assert.match(backgroundSource, /const manifest = prepareManifestForDispatch\([\s\S]*?log\.manifests\[0\]/);
+    assert.match(backgroundSource, /if \(dispatchFirstMaxSparkledCapture\(tabId, currentLog\)\) return;/);
+    assert.doesNotMatch(
+        backgroundSource.slice(
+            backgroundSource.indexOf('function recordProtectedCommandStages'),
+            backgroundSource.indexOf('function manifestsForTabCapture'),
+        ),
+        /command-ready/,
+    );
+    assert.match(queuePageSource, /metadataDetailUrl: job\.detailUrl/);
+    assert.match(queuePageSource, /seriesTitle: job\.seriesTitle/);
+});
+
+test('HBO Max Queue Mode consumes the same fresh sparkled log shown by the normal panel', () => {
+    assert.match(queuePageSource, /async function dispatchVisibleMaxSparkle\(job, navigationId, tabId, log\)/);
+    assert.match(queuePageSource, /async function claimVisibleMaxSparkle\(job, navigationId, tabId\)/);
+    assert.match(queuePageSource, /chrome\.runtime\.sendMessage\(\{ type: 'GET_LOGS' \}\)/);
+    assert.match(queuePageSource, /\['WIDEVINE', 'CLEARKEY'\]\.includes\(log\?\.type\)/);
+    assert.match(queuePageSource, /log\.manifests\.some\(\(manifest\) => isMaxManifestUrl\(manifest\?\.url\)\)/);
+    assert.match(queuePageSource, /if \(await claimVisibleMaxSparkle\(job, navigationId, tabId\)\)/);
+    assert.match(queuePageSource, /Sparkled command found; dispatching to MediaFab Companion/);
+    assert.match(queuePageSource, /areaName === 'local' && activeCapture/);
+    assert.match(queuePageSource, /void dispatchVisibleMaxSparkle\(job, navigationId, tabId, log\)/);
+});
+
+test('HBO Max sparkles are atomically claimed across every open Queue tab', () => {
+    assert.match(queuePageSource, /type: 'MULTI_MODE_CLAIM_MAX_SPARKLE'/);
+    assert.match(queuePageSource, /maxSparkleClaimIdentity = `\$\{message\.capture\.pssh \|\| ''\}\\n\$\{message\.capture\.manifest\.url\}`/);
+    assert.match(queuePageSource, /if \(!claim\?\.claimed[\s\S]*?return;/);
+    assert.match(backgroundSource, /let maxQueueSparkleLaunchClaims = new Map\(\)/);
+    assert.match(backgroundSource, /case "MULTI_MODE_CLAIM_MAX_SPARKLE"/);
+    assert.match(backgroundSource, /maxQueueSparkleLaunchClaims\.has\(identity\)/);
+    assert.match(queuePageSource, /type: 'MULTI_MODE_RELEASE_MAX_SPARKLE'/);
 });
 
 test('BBC iPlayer discovery uses public episode PIDs and the normal Queue picker shape', async () => {
@@ -1016,11 +1598,12 @@ test('BBC iPlayer normal command requires an exact episode link and preserves th
 
 test('extension-owned HBO Max discovery builds the normal season and episode picker with exact UUID playback links', async () => {
     const originalFetch = globalThis.fetch;
+    const originalChrome = globalThis.chrome;
     const showId = '9f4a2d0c-1111-4222-8333-abcdefabcdef';
     const episodes = [
         {
             hbomaxId: 'ep-one', episodeNumber: 1,
-            episodeUrl: '/video/watch/11111111-1111-4111-8111-111111111111',
+            episodeUrl: '/video/watch/11111111-1111-4111-8111-111111111111?pf%5BadJourneyId%5D=journey-one',
             title: { full: 'First Episode' }, summary: { full: 'The first story.' },
             images: { default: 'https://img.test/one.jpg' },
         },
@@ -1049,6 +1632,15 @@ test('extension-owned HBO Max discovery builds the normal season and episode pic
         status: 200,
         async text() { return page; },
     });
+    globalThis.chrome = {
+        runtime: {
+            async sendMessage(message) {
+                return message.type === 'MAX_RESOLVE_CATALOG_URL'
+                    ? { catalogUrl: `https://www.hbomax.com/show/${showId}` }
+                    : null;
+            },
+        },
+    };
     try {
         const catalog = await discoverHBOMaxCatalog(new URL(`https://www.hbomax.com/show/${showId}`));
         assert.equal(catalog.provider, 'max');
@@ -1062,6 +1654,10 @@ test('extension-owned HBO Max discovery builds the normal season and episode pic
             [1, 'First Episode', 'https://play.hbomax.com/video/watch/11111111-1111-4111-8111-111111111111', `https://www.hbomax.com/show/${showId}`],
             [2, 'Second Episode', 'https://play.hbomax.com/video/watch/22222222-2222-4222-8222-222222222222', `https://www.hbomax.com/show/${showId}`],
         ]);
+        assert.equal(
+            catalog.seasons[0].episodes[0].publicEpisodeUrl,
+            'https://www.hbomax.com/video/watch/11111111-1111-4111-8111-111111111111?pf%5BadJourneyId%5D=journey-one',
+        );
         const jobs = buildBatchJobs(catalog, {
             ...DEFAULT_MULTI_MODE_SETTINGS,
             destination: '/tmp/HBO Max',
@@ -1070,8 +1666,14 @@ test('extension-owned HBO Max discovery builds the normal season and episode pic
         assert.equal(jobs.length, 2);
         assert.equal(jobs[0].detailUrl, catalog.seasons[0].episodes[0].detailUrl);
         assert.equal(jobs[1].detailUrl, catalog.seasons[0].episodes[1].detailUrl);
+        const fromPlayer = await discoverHBOMaxCatalog(new URL(
+            'https://play.hbomax.com/video/watch/11111111-1111-4111-8111-111111111111',
+        ));
+        assert.equal(fromPlayer.seriesTitle, 'Example Max Series');
+        assert.equal(fromPlayer.seriesEpisodeCount, 2);
     } finally {
         globalThis.fetch = originalFetch;
+        globalThis.chrome = originalChrome;
     }
 });
 
@@ -1118,6 +1720,45 @@ test('extension-owned Crunchyroll discovery builds the series and episode catalo
         assert.equal(catalog.seasons[0].episodes[0].playbackUrl, 'https://www.crunchyroll.com/watch/EPISODE1/pilot');
         assert.equal(catalog.seriesPosterUrl, 'https://img.test/poster.jpg');
         assert.ok(requests.every((request) => request.options.headers.Accept === 'application/json'));
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('Crunchyroll Queue Mode converts consecutive overall episode numbers to season-local numbers', async () => {
+    const originalFetch = globalThis.fetch;
+    const payloads = new Map([
+        ['token', { access_token: 'test-token', expires_in: 3600 }],
+        ['/content/v2/cms/objects/GSERIES', { data: [{ title: 'Two Season Show', series_metadata: {} }] }],
+        ['/content/v2/cms/series/GSERIES?', { data: [{ title: 'Two Season Show' }] }],
+        ['/content/v2/cms/series/GSERIES/seasons', { data: [{
+            id: 'SEASON2', season_display_number: 2, title: 'Season 2',
+            versions: [{ guid: 'SEASON2', original: true }],
+        }] }],
+        ['/content/v2/cms/seasons/SEASON2/episodes', { data: [
+            { id: 'EP13', episode_number: 13, title: 'Season Two Premiere', versions: [{ guid: 'EP13', audio_locale: 'en-US' }] },
+            { id: 'EP14', episode_number: 14, title: 'Second Episode', versions: [{ guid: 'EP14', audio_locale: 'en-US' }] },
+        ] }],
+    ]);
+    globalThis.fetch = async (input) => {
+        const url = String(input);
+        const key = url.includes('/auth/v1/token')
+            ? 'token'
+            : [...payloads.keys()].filter((candidate) => candidate !== 'token')
+                .sort((left, right) => right.length - left.length)
+                .find((candidate) => url.includes(candidate));
+        return { ok: Boolean(key), status: key ? 200 : 404, async json() { return payloads.get(key); } };
+    };
+    try {
+        const catalog = await discoverCrunchyrollCatalog(new URL('https://www.crunchyroll.com/series/GSERIES/show'));
+        assert.deepEqual(catalog.seasons[0].episodes.map((episode) => ({
+            episodeNumber: episode.episodeNumber,
+            providerEpisodeNumber: episode.providerEpisodeNumber,
+            id: episode.id,
+        })), [
+            { episodeNumber: 1, providerEpisodeNumber: 13, id: 'crunchyroll:EP13' },
+            { episodeNumber: 2, providerEpisodeNumber: 14, id: 'crunchyroll:EP14' },
+        ]);
     } finally {
         globalThis.fetch = originalFetch;
     }

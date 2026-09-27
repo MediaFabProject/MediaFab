@@ -1,4 +1,119 @@
 (async () => {
+    // MEDIAFAB_PROVIDER_EME_START
+    function createProviderEmeInterceptor({
+        MediaKeySessionClass,
+        MediaKeyMessageEventClass,
+        requestReplacement,
+        reportStage = async () => {},
+        getServerCertificate = () => null,
+        copyBytes,
+        encodeBytes,
+        decodeBytes,
+    }) {
+        if (!MediaKeySessionClass || !MediaKeyMessageEventClass) return null;
+        const installState = Symbol.for('mediafab.provider-eme.install-state');
+        const prototype = MediaKeySessionClass.prototype;
+        if (prototype[installState]) return prototype[installState];
+
+        const listenerMaps = new WeakMap();
+        const propertyListeners = new WeakMap();
+        const originalAdd = prototype.addEventListener;
+        const originalRemove = prototype.removeEventListener;
+        const invoke = (listener, thisValue, event) => {
+            if (typeof listener === 'object' && typeof listener.handleEvent === 'function') {
+                return listener.handleEvent.call(listener, event);
+            }
+            return listener.call(thisValue, event);
+        };
+        const intercept = async (event, session) => {
+            if (!(event instanceof MediaKeyMessageEventClass)
+                || !event.isTrusted
+                || event.message.byteLength <= 2) return false;
+            event.stopImmediatePropagation();
+            event.preventDefault();
+            // Diagnostics must never delay or block the license-request path.
+            // REQUEST itself also marks the tab protected in the background.
+            void reportStage('eme-message');
+            const messageBytes = copyBytes(event.message);
+            const serverCertificate = getServerCertificate(session);
+            const replacement = await requestReplacement(JSON.stringify({
+                challenge: encodeBytes(messageBytes),
+                serverCertificate: serverCertificate ? encodeBytes(serverCertificate) : null,
+            }));
+            if (typeof replacement !== 'string' || !replacement) {
+                throw new Error('MediaFab did not receive a replacement license request.');
+            }
+            void reportStage('challenge-replaced');
+            session.dispatchEvent(new MediaKeyMessageEventClass('message', {
+                messageType: event.messageType,
+                message: copyBytes(decodeBytes(replacement)).buffer,
+            }));
+            return true;
+        };
+        const wrap = (listener, session) => {
+            if (!listener || !['function', 'object'].includes(typeof listener)) return listener;
+            let listeners = listenerMaps.get(session);
+            if (!listeners) {
+                listeners = new WeakMap();
+                listenerMaps.set(session, listeners);
+            }
+            let wrapped = listeners.get(listener);
+            if (!wrapped) {
+                wrapped = async function wrappedProviderMessage(event) {
+                    try {
+                        if (await intercept(event, session)) return;
+                    } catch {
+                        void reportStage('challenge-error');
+                        return;
+                    }
+                    return invoke(listener, this, event);
+                };
+                listeners.set(listener, wrapped);
+            }
+            return wrapped;
+        };
+
+        prototype.addEventListener = function addEventListener(type, listener, ...rest) {
+            return originalAdd.call(this, type, type === 'message' ? wrap(listener, this) : listener, ...rest);
+        };
+        prototype.removeEventListener = function removeEventListener(type, listener, ...rest) {
+            const wrapped = type === 'message' ? listenerMaps.get(this)?.get(listener) : null;
+            return originalRemove.call(this, type, wrapped || listener, ...rest);
+        };
+
+        let owner = prototype;
+        let descriptor = null;
+        while (owner && !descriptor) {
+            descriptor = Object.getOwnPropertyDescriptor(owner, 'onmessage');
+            owner = Object.getPrototypeOf(owner);
+        }
+        if (typeof descriptor?.get === 'function' && typeof descriptor?.set === 'function') {
+            Object.defineProperty(prototype, 'onmessage', {
+                configurable: true,
+                enumerable: descriptor.enumerable,
+                get() {
+                    return propertyListeners.get(this)?.original || descriptor.get.call(this);
+                },
+                set(listener) {
+                    if (!listener) {
+                        propertyListeners.delete(this);
+                        descriptor.set.call(this, listener);
+                        return;
+                    }
+                    const wrapped = wrap(listener, this);
+                    propertyListeners.set(this, { original: listener, wrapped });
+                    descriptor.set.call(this, wrapped);
+                },
+            });
+        }
+
+        const state = { listenerMaps, propertyListeners };
+        Object.defineProperty(prototype, installState, { value: state });
+        reportStage('script-ready');
+        return state;
+    }
+    // MEDIAFAB_PROVIDER_EME_END
+
     const isDisneyPlusPage = /(^|\.)disneyplus\.com$/i.test(window.location.hostname)
         || /^https?:\/\/[^/]*\.?disneyplus\.com\//i.test(document.referrer || '');
     const amazonPrimeHostPattern = /(^|\.)(?:primevideo\.com|amazon\.(?:ae|ca|cn|com|de|eg|es|fr|in|it|nl|pl|sa|se|sg|co\.jp|co\.uk|com\.au|com\.be|com\.br|com\.mx|com\.tr))$/i;
@@ -19,7 +134,20 @@
                 return false;
             }
         })();
-    const usesOnMessageInterception = isMaxVideoPage;
+    const crunchyrollHostPattern = /(^|\.)crunchyroll\.com$/i;
+    const isCrunchyrollVideoPage = crunchyrollHostPattern.test(window.location.hostname)
+        || (() => {
+            try {
+                return crunchyrollHostPattern.test(new URL(document.referrer || '').hostname);
+            } catch {
+                return false;
+            }
+        })();
+    const usesProviderScopedInterception = isMaxVideoPage || isCrunchyrollVideoPage;
+    const providerName = isCrunchyrollVideoPage ? 'crunchyroll' : (isMaxVideoPage ? 'max' : '');
+    const providerCaptureId = usesProviderScopedInterception && globalThis.crypto?.randomUUID
+        ? globalThis.crypto.randomUUID()
+        : `capture-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
     const proxy = (object, method, handler) => {
         const original = object[method];
@@ -345,7 +473,7 @@
         }
 
         for (const candidate of candidates.values()) {
-            await emitAndWaitForResponse("SUBTITLE", JSON.stringify({
+            await emitCaptureMessage("SUBTITLE", JSON.stringify({
                 ...candidate,
                 sourceUrl,
                 contentIdentity: candidate.observedDirectly && candidate.url === sourceUrl
@@ -473,7 +601,7 @@
                 return;
             }
             capturedDirectVideoUrls.add(resolvedUrl);
-            await emitAndWaitForResponse("DIRECT_VIDEO", JSON.stringify({ url: resolvedUrl }));
+            await emitCaptureMessage("DIRECT_VIDEO", JSON.stringify({ url: resolvedUrl }));
         } catch {
             // Ignore non-URL values such as a MediaSource blob URL.
         }
@@ -538,7 +666,101 @@
         });
     }
 
-    let lastMaxMetadataLink = '';
+    const providerBridgeReadyEvent = 'mediafabProviderBridgeReady';
+    const providerBridgePingEvent = 'mediafabProviderBridgePing';
+    const providerBridgeRequestEvent = 'mediafabProviderBridgeRequest';
+    const providerBridgeResponseEvent = 'mediafabProviderBridgeResponse';
+    let providerBridgeReady = false;
+    const providerBridgeWaiters = new Set();
+
+    document.addEventListener(providerBridgeReadyEvent, () => {
+        providerBridgeReady = true;
+        for (const resolve of providerBridgeWaiters) resolve();
+        providerBridgeWaiters.clear();
+    });
+
+    function waitForProviderBridge(timeoutMs = 5000) {
+        if (providerBridgeReady) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+            let finished = false;
+            const finish = (error = null) => {
+                if (finished) return;
+                finished = true;
+                clearInterval(pingTimer);
+                clearTimeout(timeoutTimer);
+                providerBridgeWaiters.delete(onReady);
+                if (error) reject(error);
+                else resolve();
+            };
+            const onReady = () => finish();
+            providerBridgeWaiters.add(onReady);
+            const ping = () => document.dispatchEvent(new CustomEvent(providerBridgePingEvent));
+            const pingTimer = setInterval(ping, 50);
+            const timeoutTimer = setTimeout(
+                () => finish(new Error('MediaFab provider bridge did not become ready.')),
+                timeoutMs,
+            );
+            ping();
+        });
+    }
+
+    async function providerEmitAndWaitForResponse(type, body, timeoutMs = 30000) {
+        await waitForProviderBridge();
+        return new Promise((resolve, reject) => {
+            const requestId = globalThis.crypto?.randomUUID?.()
+                || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            const responseHandler = (event) => {
+                let detail = null;
+                try {
+                    detail = typeof event.detail === 'string'
+                        ? JSON.parse(event.detail)
+                        : event.detail;
+                } catch {
+                    return;
+                }
+                if (!detail || detail.requestId !== requestId) return;
+                document.removeEventListener(providerBridgeResponseEvent, responseHandler);
+                clearTimeout(timeout);
+                if (detail.error) reject(new Error(detail.error));
+                else resolve(detail.body);
+            };
+            const timeout = setTimeout(() => {
+                document.removeEventListener(providerBridgeResponseEvent, responseHandler);
+                reject(new Error(`MediaFab provider request timed out at ${type}.`));
+            }, timeoutMs);
+            document.addEventListener(providerBridgeResponseEvent, responseHandler);
+            document.dispatchEvent(new CustomEvent(providerBridgeRequestEvent, {
+                // Firefox does not safely expose object-valued CustomEvent
+                // details across MAIN and ISOLATED worlds. Keep the structured
+                // envelope, but transport it as a JSON string.
+                detail: JSON.stringify({
+                    requestId,
+                    type,
+                    body,
+                    provider: providerName,
+                    captureId: providerCaptureId,
+                }),
+            }));
+        });
+    }
+
+    function emitCaptureMessage(type, body) {
+        return usesProviderScopedInterception
+            ? providerEmitAndWaitForResponse(type, body)
+            : emitAndWaitForResponse(type, body);
+    }
+
+    async function reportProviderStage(stage) {
+        if (!usesProviderScopedInterception) return;
+        console.debug('[MediaFab capture]', providerName, stage, providerCaptureId);
+        try {
+            await providerEmitAndWaitForResponse('CAPTURE_STAGE', stage, 5000);
+        } catch (error) {
+            console.debug('[MediaFab capture] stage reporting failed.', error);
+        }
+    }
+
+    let lastMaxMetadataSignature = '';
     let observedMaxMetadataLink = '';
 
     const canonicalMaxShowUrl = (value) => {
@@ -581,11 +803,75 @@
         return nearby.size === 1 ? [...nearby][0] : '';
     };
 
+    const maxTitleValue = (item) => {
+        const title = item?.title && typeof item.title === 'object' ? item.title : {};
+        return String(title.full || title.short || item?.name || '').replace(/\s+/g, ' ').trim();
+    };
+
+    const collectMaxEpisodeIdentities = () => {
+        const identities = new Map();
+        const visited = new WeakSet();
+        const visit = (value) => {
+            if (typeof value === 'string') {
+                const text = value.trim();
+                if (text.startsWith('{') || text.startsWith('[')) {
+                    try { visit(JSON.parse(text)); } catch { /* Not embedded JSON. */ }
+                }
+                return;
+            }
+            if (!value || typeof value !== 'object' || visited.has(value)) return;
+            visited.add(value);
+            if (Array.isArray(value.seasons)) {
+                const seriesTitle = maxTitleValue(value);
+                for (const season of value.seasons) {
+                    const seasonNumber = Number.parseInt(season?.seasonNumber, 10) || 0;
+                    for (const episode of Array.isArray(season?.episodes) ? season.episodes : []) {
+                        const rawIdentity = `${episode?.episodeUrl || ''} ${episode?.hbomaxId || ''}`;
+                        const episodeId = rawIdentity.match(/[0-9a-f]{8}-[0-9a-f-]{27}/i)?.[0]?.toLowerCase();
+                        const episodeNumber = Number.parseInt(episode?.episodeNumber, 10) || 0;
+                        if (episodeId && seriesTitle && seasonNumber && episodeNumber) {
+                            identities.set(episodeId, {
+                                seriesTitle,
+                                seasonNumber,
+                                episodeNumber,
+                                episodeTitle: maxTitleValue(episode),
+                            });
+                        }
+                    }
+                }
+            }
+            if (Array.isArray(value)) value.forEach(visit);
+            else Object.values(value).forEach(visit);
+        };
+        for (const script of document.scripts) {
+            const text = String(script.textContent || '').trim();
+            if (!text.startsWith('{') && !text.startsWith('[')) continue;
+            try { visit(JSON.parse(text)); } catch { /* Not a JSON hydration script. */ }
+        }
+        return identities;
+    };
+
     const emitMaxMetadataLink = () => {
         const detailUrl = resolveMaxMetadataLink();
-        if (!detailUrl || detailUrl === lastMaxMetadataLink) return;
-        lastMaxMetadataLink = detailUrl;
-        emitAndWaitForResponse('MAX_METADATA_LINK', detailUrl).catch(() => {});
+        if (!detailUrl) return;
+        const episodeIds = new Set();
+        for (const script of document.scripts) {
+            for (const match of String(script.textContent || '').matchAll(
+                /(?:\\?\/)+video(?:\\?\/)+watch(?:\\?\/)+([0-9a-f-]{36})/gi,
+            )) {
+                episodeIds.add(match[1].toLowerCase());
+            }
+        }
+        const episodeIdentities = collectMaxEpisodeIdentities();
+        episodeIdentities.forEach((_identity, episodeId) => episodeIds.add(episodeId));
+        const signature = `${detailUrl}\n${[...episodeIds].sort().join(',')}\n${JSON.stringify([...episodeIdentities])}`;
+        if (signature === lastMaxMetadataSignature) return;
+        lastMaxMetadataSignature = signature;
+        emitCaptureMessage('MAX_METADATA_LINK', JSON.stringify({
+            detailUrl,
+            episodeIds: [...episodeIds],
+            episodeIdentities: Object.fromEntries(episodeIdentities),
+        })).catch(() => {});
     };
 
     const observeMaxMetadataPayload = (payload) => {
@@ -627,6 +913,7 @@
     }
 
     let lastDisneyMetadataLink = '';
+    const disneySameIdentityLookups = new Map();
 
     const canonicalDisneyEntityUrl = (value) => {
         try {
@@ -653,10 +940,10 @@
         if (!playId) return '';
         const nearby = new Set();
         for (const script of document.scripts) {
-            const text = script.textContent || '';
+            const text = (script.textContent || '').replace(/\\\//g, '/');
             const identityIndex = text.toLowerCase().indexOf(playId.toLowerCase());
             if (identityIndex < 0) continue;
-            const candidates = [...text.matchAll(/(?:\\?\/)?browse\\?\/entity-([0-9a-f-]{36})/gi)]
+            const candidates = [...text.matchAll(/\/browse\/entity-([0-9a-f-]{36})/gi)]
                 .map((match) => ({
                     url: `https://www.disneyplus.com/browse/entity-${match[1].toLowerCase()}`,
                     distance: Math.abs((match.index || 0) - identityIndex),
@@ -667,17 +954,46 @@
         return nearby.size === 1 ? [...nearby][0] : '';
     };
 
-    const emitDisneyMetadataLink = () => {
-        const detailUrl = resolveDisneyMetadataLink();
+    const resolveDisneySameIdentityMetadataLink = (playId) => {
+        const normalizedId = String(playId || '').toLowerCase();
+        if (!/^[0-9a-f-]{36}$/.test(normalizedId)) return Promise.resolve('');
+        if (!disneySameIdentityLookups.has(normalizedId)) {
+            disneySameIdentityLookups.set(normalizedId, (async () => {
+                const expected = `https://www.disneyplus.com/browse/entity-${normalizedId}`;
+                try {
+                    const response = await fetch(expected, { credentials: 'include' });
+                    if (!response.ok) return '';
+                    const documentCopy = new DOMParser().parseFromString(await response.text(), 'text/html');
+                    const advertised = [
+                        documentCopy.querySelector('link[rel="canonical"]')?.href,
+                        documentCopy.querySelector('meta[property="og:url"]')?.content,
+                    ].map(canonicalDisneyEntityUrl).filter(Boolean);
+                    return advertised.includes(expected) ? expected : '';
+                } catch {
+                    return '';
+                }
+            })());
+        }
+        return disneySameIdentityLookups.get(normalizedId);
+    };
+
+    const emitDisneyMetadataLink = async () => {
+        let detailUrl = resolveDisneyMetadataLink();
+        if (!detailUrl) {
+            const playId = location.pathname.match(
+                /\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?play\/([0-9a-f-]{36})(?:\/|$)/i,
+            )?.[1];
+            detailUrl = await resolveDisneySameIdentityMetadataLink(playId);
+        }
         if (!detailUrl || detailUrl === lastDisneyMetadataLink) return;
         lastDisneyMetadataLink = detailUrl;
         emitAndWaitForResponse('DISNEY_METADATA_LINK', detailUrl).catch(() => {});
     };
 
     if (isDisneyPlusPage) {
-        emitDisneyMetadataLink();
-        document.addEventListener('DOMContentLoaded', emitDisneyMetadataLink, { once: true });
-        const disneyMetadataTimer = setInterval(emitDisneyMetadataLink, 2000);
+        emitDisneyMetadataLink().catch(() => {});
+        document.addEventListener('DOMContentLoaded', () => emitDisneyMetadataLink().catch(() => {}), { once: true });
+        const disneyMetadataTimer = setInterval(() => emitDisneyMetadataLink().catch(() => {}), 2000);
         setTimeout(() => clearInterval(disneyMetadataTimer), 30000);
     }
 
@@ -915,7 +1231,6 @@
     const sessionMediaKeys = new WeakMap();
     const sessionServerCertificates = new WeakMap();
     const wrappedMessageListeners = new WeakMap();
-    const providerOnMessageListeners = new WeakMap();
 
     const copyBytes = (value) => {
         if (value instanceof ArrayBuffer) {
@@ -948,78 +1263,25 @@
         });
     }
 
-    if (usesOnMessageInterception && typeof MediaKeySession !== 'undefined'
+    if (usesProviderScopedInterception && typeof MediaKeySession !== 'undefined'
         && typeof MediaKeyMessageEvent !== 'undefined') {
-        let descriptorOwner = MediaKeySession.prototype;
-        let onMessageDescriptor = null;
-        while (descriptorOwner && !onMessageDescriptor) {
-            onMessageDescriptor = Object.getOwnPropertyDescriptor(descriptorOwner, 'onmessage');
-            descriptorOwner = Object.getPrototypeOf(descriptorOwner);
-        }
-        if (typeof onMessageDescriptor?.get === 'function'
-            && typeof onMessageDescriptor?.set === 'function') {
-            try {
-                Object.defineProperty(MediaKeySession.prototype, 'onmessage', {
-                    configurable: true,
-                    enumerable: onMessageDescriptor.enumerable,
-                    get() {
-                        return providerOnMessageListeners.get(this)?.original
-                            || onMessageDescriptor.get.call(this);
-                    },
-                    set(listener) {
-                        if (!listener) {
-                            providerOnMessageListeners.delete(this);
-                            onMessageDescriptor.set.call(this, listener);
-                            return;
-                        }
-                        const session = this;
-                        const wrapped = async function(event) {
-                            const isTrustedMessage = event instanceof MediaKeyMessageEvent && event.isTrusted;
-                            const messageBytes = isTrustedMessage ? copyBytes(event.message) : null;
-                            if (isTrustedMessage && messageBytes.byteLength > 2) {
-                                event.stopImmediatePropagation();
-                                event.preventDefault();
-
-                                let challenge = messageBytes;
-                                try {
-                                    const serverCertificate = getServerCertificate(session);
-                                    const payload = JSON.stringify({
-                                        challenge: b64.encode(messageBytes),
-                                        serverCertificate: serverCertificate ? b64.encode(serverCertificate) : null,
-                                    });
-                                    const replacement = await emitAndWaitForResponse('REQUEST', payload);
-                                    if (typeof replacement === 'string' && replacement) {
-                                        challenge = b64.decode(replacement);
-                                    }
-                                } catch (error) {
-                                    console.debug('MediaFab challenge replacement failed; preserving playback.', error);
-                                }
-
-                                session.dispatchEvent(new MediaKeyMessageEvent('message', {
-                                    messageType: event.messageType,
-                                    message: copyBytes(challenge).buffer,
-                                }));
-                                return;
-                            }
-                            if (typeof listener === 'object' && typeof listener.handleEvent === 'function') {
-                                return listener.handleEvent.call(listener, event);
-                            }
-                            return listener.call(this, event);
-                        };
-                        providerOnMessageListeners.set(this, { original: listener, wrapped });
-                        onMessageDescriptor.set.call(this, wrapped);
-                    },
-                });
-            } catch (error) {
-                console.debug('MediaFab could not install the provider onmessage interceptor.', error);
-            }
-        }
+        createProviderEmeInterceptor({
+            MediaKeySessionClass: MediaKeySession,
+            MediaKeyMessageEventClass: MediaKeyMessageEvent,
+            requestReplacement: (payload) => providerEmitAndWaitForResponse('REQUEST', payload),
+            reportStage: reportProviderStage,
+            getServerCertificate,
+            copyBytes,
+            encodeBytes: b64.encode,
+            decodeBytes: b64.decode,
+        });
     }
 
     if (typeof EventTarget !== 'undefined') {
         proxy(EventTarget.prototype, 'addEventListener', (target, thisArg, args) => {
             const [type, listener] = args;
-            if (thisArg == null || typeof MediaKeySession === 'undefined'
+            if (usesProviderScopedInterception
+                || thisArg == null || typeof MediaKeySession === 'undefined'
                 || !(thisArg instanceof MediaKeySession)
                 || typeof MediaKeyMessageEvent === 'undefined'
                 || type !== "message" || !listener
@@ -1100,7 +1362,8 @@
 
         proxy(EventTarget.prototype, 'removeEventListener', (target, thisArg, args) => {
             const [type, listener] = args;
-            if (type === 'message' && listener && typeof MediaKeySession !== 'undefined'
+            if (!usesProviderScopedInterception
+                && type === 'message' && listener && typeof MediaKeySession !== 'undefined'
                 && thisArg instanceof MediaKeySession) {
                 args[1] = wrappedMessageListeners.get(thisArg)?.get(listener) || listener;
             }
@@ -1116,7 +1379,11 @@
 
             let certificateHandled = false;
             try {
-                const inspection = await emitAndWaitForResponse("CERTIFICATE", b64.encode(args[0]));
+                const emitResponse = usesProviderScopedInterception
+                    ? providerEmitAndWaitForResponse
+                    : emitAndWaitForResponse;
+                if (usesProviderScopedInterception) await reportProviderStage('license-observed');
+                const inspection = await emitResponse("CERTIFICATE", b64.encode(args[0]));
                 const prefix = "CERTIFICATE:";
                 if (typeof inspection === "string" && inspection.startsWith(prefix)) {
                     sessionServerCertificates.set(thisArg, b64.decode(inspection.slice(prefix.length)));
@@ -1126,7 +1393,10 @@
                 console.debug("MediaFab service-certificate inspection failed.", error);
             }
             if (!certificateHandled) {
-                await emitAndWaitForResponse("RESPONSE", b64.encode(args[0]));
+                const emitResponse = usesProviderScopedInterception
+                    ? providerEmitAndWaitForResponse
+                    : emitAndWaitForResponse;
+                await emitResponse("RESPONSE", b64.encode(args[0]));
             }
 
             try {
@@ -1142,7 +1412,17 @@
 
         thisArg.requestMethod = method.toUpperCase();
         thisArg.requestURL = url;
+        thisArg.mediaFabRequestHeaders = {};
 
+        return target.apply(thisArg, args);
+    });
+
+    proxy(XMLHttpRequest.prototype, "setRequestHeader", (target, thisArg, args) => {
+        const [name, value] = args;
+        if (typeof name === 'string' && value != null) {
+            thisArg.mediaFabRequestHeaders ||= {};
+            thisArg.mediaFabRequestHeaders[name] = String(value);
+        }
         return target.apply(thisArg, args);
     });
 
@@ -1191,12 +1471,15 @@
                 observeMaxMetadataPayload(body);
                 const manifest_type = getManifestType(body);
                 if (manifest_type) {
-                    console.log("WVP2 FOUND MANIFEST", manifest_type, thisArg.responseURL);
-                    await emitAndWaitForResponse("MANIFEST", JSON.stringify({
+                    if (!usesProviderScopedInterception) {
+                        console.log("WVP2 FOUND MANIFEST", manifest_type, thisArg.responseURL);
+                    }
+                    await emitCaptureMessage("MANIFEST", JSON.stringify({
                         url: thisArg.responseURL,
                         type: manifest_type,
                         durationSeconds: await getDetectedManifestDuration(body, manifest_type, thisArg.responseURL),
                         psshValues: getManifestPsshValues(body),
+                        requestHeaders: thisArg.mediaFabRequestHeaders || {},
                         amazonEpisodeIdentity: currentAmazonEpisodeIdentity,
                     }));
                 }
@@ -1228,7 +1511,7 @@
                     observeMaxMetadataPayload(text);
                     const manifest_type = getManifestType(text);
                     if (manifest_type && url) {
-                        await emitAndWaitForResponse("MANIFEST", JSON.stringify({
+                        await emitCaptureMessage("MANIFEST", JSON.stringify({
                             url,
                             type: manifest_type,
                             durationSeconds: await getDetectedManifestDuration(text, manifest_type, url),

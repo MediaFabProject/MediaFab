@@ -5,6 +5,7 @@ import { disneyPlusAdapter } from './disneyplus.mjs';
 import { hboMaxAdapter } from './hbo-max.mjs';
 import { pbsKidsAdapter } from './pbs-kids.mjs';
 import { paramountPlusAdapter } from './paramountplus.mjs';
+import { netflixAdapter } from './netflix.mjs';
 
 const adapters = [
     amazonPrimeAdapter,
@@ -13,6 +14,7 @@ const adapters = [
     disneyPlusAdapter,
     hboMaxAdapter,
     pbsKidsAdapter,
+    netflixAdapter,
     paramountPlusAdapter,
 ];
 const playbackAdapters = [amazonPrimeAdapter, crunchyrollAdapter, disneyPlusAdapter, hboMaxAdapter, pbsKidsAdapter];
@@ -37,7 +39,7 @@ export async function discoverProviderCatalog(url) {
     return adapter.discover(parsed);
 }
 
-export async function activateProviderPlayback(providerId, tabId) {
+export async function activateProviderPlayback(providerId, tabId, context = {}) {
     const adapter = playbackAdapters.find((candidate) => candidate.id === providerId);
-    return typeof adapter?.activate === 'function' ? adapter.activate(tabId) : null;
+    return typeof adapter?.activate === 'function' ? adapter.activate(tabId, context) : null;
 }

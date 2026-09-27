@@ -10,7 +10,7 @@ import {
     createCrunchyrollMediaResolutionCommand,
     createCrunchyrollTemporarySaveNameArgument,
 } from "./metadata-links.mjs";
-import { buildNormalMediaCommand } from "./command-builder.mjs";
+import { applyPreferredSubtitleLanguage, buildNormalMediaCommand } from "./command-builder.mjs";
 import { CompanionClient } from "../multi-mode/companion.mjs";
 import {
     buildParamountPlusArguments,
@@ -19,6 +19,15 @@ import {
     mountParamountPlusSettings,
     normalizeParamountPlusSettings,
 } from "../multi-mode/paramountplus-settings.mjs";
+import {
+    buildNetflixArguments,
+    buildNetflixServiceArguments,
+    getNetflixPageTitle,
+    isNetflixPage,
+    mountNetflixSettings,
+    normalizeNetflixSettings,
+} from "../multi-mode/netflix-settings.mjs";
+import { discoverNetflixCatalog } from "../multi-mode/providers/netflix.mjs";
 import {
     buildBBCIPlayerCommand,
     isBBCIPlayerEpisodePage,
@@ -37,9 +46,39 @@ let connectedMediaFabCompanionFolder = '';
 let activeParamountPlusUrl = '';
 let activeParamountPlusTitle = '';
 let paramountPlusSettings = normalizeParamountPlusSettings();
+let activeNetflixUrl = '';
+let activeNetflixTitle = '';
+let activeNetflixEpisode = null;
+let netflixSettings = normalizeNetflixSettings();
 let bbcIPlayerSettings = normalizeBBCIPlayerSettings();
 let activeBBCIPlayerUrl = '';
 let activeBBCIPlayerTitle = '';
+
+function providerFamily(value = '') {
+    try {
+        const hostname = new URL(value).hostname.toLowerCase();
+        if (/(^|\.)crunchyroll\.com$/.test(hostname)) return 'crunchyroll';
+        if (/(^|\.)disneyplus\.com$/.test(hostname)) return 'disneyplus';
+        if (/(^|\.)(?:hbo)?max\.com$/.test(hostname)) return 'max';
+        if (/(^|\.)primevideo\.com$/.test(hostname) || /(^|\.)amazon\./.test(hostname)) return 'primevideo';
+        if (/(^|\.)paramountplus\.com$/.test(hostname)) return 'paramountplus';
+        if (/(^|\.)bbc\.co\.uk$/.test(hostname)) return 'bbciplayer';
+        if (/(^|\.)pbskids\.org$/.test(hostname)) return 'pbskids';
+        return hostname;
+    } catch {
+        return '';
+    }
+}
+
+async function captureBelongsToActiveTab(result) {
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (Number.isInteger(result?.tabId) && result.tabId >= 0 && Number.isInteger(activeTab?.id)) {
+        return result.tabId === activeTab.id;
+    }
+    const captureProvider = providerFamily(result?.url);
+    const activeProvider = providerFamily(activeTab?.url);
+    return Boolean(captureProvider && activeProvider && captureProvider === activeProvider);
+}
 
 function buildParamountPlusNormalArguments(settings) {
     return buildParamountPlusArguments({
@@ -191,6 +230,18 @@ const use_single_quotes = document.getElementById('use-single-quotes');
 use_single_quotes.addEventListener('change', async function (){
     await SettingsManager.saveUseSingleQuotes(use_single_quotes.checked);
 });
+
+const preferred_subtitle_language = document.getElementById('preferred-subtitle-language');
+const only_preferred_subtitle_language = document.getElementById('only-preferred-subtitle-language');
+async function saveNormalSubtitlePreference() {
+    await SettingsManager.saveSubtitlePreference(
+        preferred_subtitle_language.value,
+        only_preferred_subtitle_language.checked,
+    );
+    await refreshGeneratedCommands();
+}
+preferred_subtitle_language.addEventListener('change', saveNormalSubtitlePreference);
+only_preferred_subtitle_language.addEventListener('change', saveNormalSubtitlePreference);
 
 const downloader_name = document.getElementById('downloader-name');
 downloader_name.addEventListener('input', async function (){
@@ -350,7 +401,7 @@ async function refreshParamountPlusNormalMode() {
         ? getParamountPlusPageTitle(activeParamountPlusUrl, activeTab.title || '')
         : '';
     document.getElementById('paramountplus-normal-card').hidden = !active;
-    document.getElementById('metadata-getter-detail-link-fields').hidden = active;
+    document.getElementById('metadata-getter-detail-link-fields').hidden = active || Boolean(activeNetflixUrl);
     document.getElementById('paramountplus-normal-metadata-note').hidden = !active;
     if (!active) return;
     if (metadata_getter_type.value !== 'mme') {
@@ -359,6 +410,121 @@ async function refreshParamountPlusNormalMode() {
         await loadSelectedMetadataGetterConfig();
     }
     await refreshParamountPlusNormalStatus();
+}
+
+async function refreshNetflixNormalMode() {
+    let activeTab = {};
+    try {
+        [activeTab = {}] = await chrome.tabs.query({ active: true, currentWindow: true });
+    } catch { activeTab = {}; }
+    activeNetflixUrl = isNetflixPage(activeTab.url || '') ? activeTab.url : '';
+    activeNetflixTitle = activeNetflixUrl ? getNetflixPageTitle(activeNetflixUrl, activeTab.title || '') : '';
+    activeNetflixEpisode = null;
+    const active = Boolean(activeNetflixUrl);
+    document.getElementById('netflix-normal-card').hidden = !active;
+    document.getElementById('metadata-getter-detail-link-fields').hidden = active || Boolean(activeParamountPlusUrl);
+    if (!active) return;
+    try {
+        const [{ result: pageTitle } = {}] = await chrome.scripting.executeScript({
+            target: { tabId: activeTab.id },
+            func: () => {
+                const clean = (value) => String(value || '')
+                    .replace(/^Watch\s+/i, '')
+                    .replace(/\s*[-|–—]\s*Netflix(?: Official Site)?\s*$/i, '')
+                    .trim();
+                const jsonNames = [];
+                document.querySelectorAll('script[type="application/ld+json"]').forEach((script) => {
+                    try {
+                        const value = JSON.parse(script.textContent || 'null');
+                        const visit = (item) => {
+                            if (!item || typeof item !== 'object') return;
+                            const type = Array.isArray(item['@type']) ? item['@type'].join(' ') : item['@type'];
+                            if (/Movie|TVSeries|TVEpisode|CreativeWorkSeries/i.test(String(type || ''))) {
+                                const name = clean(item.name || item.title);
+                                if (name) jsonNames.push(name);
+                            }
+                            Object.values(item).forEach((child) => {
+                                if (child && typeof child === 'object') visit(child);
+                            });
+                        };
+                        visit(value);
+                    } catch { /* Ignore malformed page metadata. */ }
+                });
+                return [
+                    document.querySelector('meta[property="og:title"]')?.content,
+                    document.querySelector('[data-uia="video-title"]')?.textContent,
+                    document.querySelector('h1')?.textContent,
+                    ...jsonNames,
+                    document.title,
+                ].map(clean).find((value) => value && !/^Netflix$/i.test(value)) || '';
+            },
+        });
+        if (pageTitle) activeNetflixTitle = pageTitle;
+    } catch { /* Fall through to public catalogue metadata. */ }
+    try {
+        const discovered = await discoverNetflixCatalog(new URL(activeNetflixUrl));
+        if (discovered?.seriesTitle && !/^Netflix(?:\s+\d+)?$/i.test(discovered.seriesTitle)) {
+            activeNetflixTitle = discovered.seriesTitle;
+        }
+        activeNetflixEpisode = discovered?.selectedEpisode || null;
+    } catch { /* Keep the page-derived fallback if Netflix withholds public metadata. */ }
+    if (metadata_getter_type.value !== 'mme') {
+        metadata_getter_type.value = 'mme';
+        await SettingsManager.saveSelectedMetadataGetter('mme');
+        await loadSelectedMetadataGetterConfig();
+    }
+    await refreshNetflixNormalStatus();
+}
+
+async function refreshNetflixNormalStatus(message = '', warning = false) {
+    const status = document.getElementById('netflix-normal-status');
+    const button = document.getElementById('netflix-normal-run');
+    const config = currentMediaFabCompanionConfig();
+    let error = !config.enabled ? 'Enable the Companion below.' : mediaFabCompanionValidationMessage(config);
+    const mme = currentMetadataGetterConfig();
+    if (!error && mme.enabled && !mme.projectFolder.startsWith('/')) error = 'Enter Media Metadata and Extras Getter’s absolute project-folder path.';
+    status.className = `handoff-status${error || warning ? ' is-warning' : ' is-ready'}`;
+    status.textContent = message || error || '';
+    button.disabled = Boolean(error) || !activeNetflixUrl;
+}
+
+async function runNetflixNormal() {
+    const button = document.getElementById('netflix-normal-run');
+    button.disabled = true;
+    button.textContent = 'Starting…';
+    try {
+        const companionConfig = currentMediaFabCompanionConfig();
+        const metadata = currentMetadataGetterConfig();
+        const netflixSeriesTitle = activeNetflixTitle || getNetflixPageTitle(activeNetflixUrl);
+        const netflixPosition = activeNetflixEpisode
+            ? `S${String(activeNetflixEpisode.seasonNumber).padStart(2, '0')}E${String(activeNetflixEpisode.episodeNumber).padStart(2, '0')}`
+            : '';
+        const netflixDisplayTitle = [
+            netflixSeriesTitle,
+            netflixPosition ? `Episode: ${netflixPosition}` : '',
+            activeNetflixEpisode?.title || '',
+        ].filter(Boolean).join(' — ');
+        const job = {
+            provider: 'netflix', backendId: 'netflix', executionMode: 'external-backend',
+            seriesTitle: netflixDisplayTitle,
+            sourceUrl: activeNetflixUrl, outputDirectory: companionConfig.destination,
+            backendArguments: buildNetflixArguments({ ...netflixSettings, wanted: '', latestEpisode: false }),
+            backendServiceArguments: buildNetflixServiceArguments(netflixSettings),
+            metadata: { ...metadata, getter: 'mme' },
+        };
+        await mediafabCompanion.request('preflight_external_backends', {
+            backendIds: ['netflix'], destination: companionConfig.destination,
+            companionFolder: companionConfig.projectFolder, jobs: [job],
+        });
+        await mediafabCompanion.request('launch_external_single', {
+            userInitiated: true, companionFolder: companionConfig.projectFolder, job,
+        });
+        await refreshNetflixNormalStatus('Started Netflix in Terminal.');
+    } catch (error) {
+        await refreshNetflixNormalStatus(`Could not start Netflix — ${error.message}`, true);
+    } finally {
+        button.textContent = 'Run';
+    }
 }
 
 async function refreshParamountPlusNormalStatus(message = '', warning = false) {
@@ -590,6 +756,19 @@ function refreshNormalCompanionRunButtons() {
     }
 }
 
+function mediaTitleFromBrowserTab(tabTitle = '') {
+    const cleaned = String(tabTitle || '')
+        .replace(/\s*(?:\||[-–—])\s*Watch on Crunchyroll\s*$/i, '')
+        .replace(/\s*(?:\||[-–—])\s*(?:HBO\s+)?Max\s*$/i, '')
+        .replace(/\s*(?:\||[-–—])\s*Disney\+\s*$/i, '')
+        .replace(/\s*(?:\||[-–—])\s*Crunchyroll\s*$/i, '')
+        .replace(/^Watch\s+/i, '')
+        .replace(/\s+Online\s*$/i, '')
+        .trim();
+    const duplicated = cleaned.match(/^(.+?)\s+\1$/i);
+    return (duplicated?.[1] || cleaned).trim();
+}
+
 async function runCapturedCommandWithCompanion({ result, select, command, keyString, button }) {
     const config = currentMediaFabCompanionConfig();
     const validationMessage = mediaFabCompanionValidationMessage(config);
@@ -602,6 +781,9 @@ async function runCapturedCommandWithCompanion({ result, select, command, keyStr
     button.textContent = 'Starting…';
     refreshMediaFabCompanionStatus('Starting the selected captured command…');
     try {
+        if (!await captureBelongsToActiveTab(result)) {
+            throw new Error('This capture belongs to another tab or provider. Refresh playback in the active media tab.');
+        }
         const launchCommand = await createCommand(select.value, keyString, config.destination);
         if (/ setup incomplete: /i.test(launchCommand)
             || launchCommand.startsWith('MediaFab command unavailable:')) {
@@ -612,7 +794,11 @@ async function runCapturedCommandWithCompanion({ result, select, command, keyStr
         const executableName = isBBCIPlayer ? 'python3' : await SettingsManager.getExecutableName();
         let title = 'Media download';
         const amazonEpisode = result.amazonEpisodeIdentity;
-        if (amazonEpisode?.status === 'resolved') {
+        const maxEpisode = result.maxEpisodeIdentity;
+        if (maxEpisode?.seriesTitle && maxEpisode.seasonNumber > 0 && maxEpisode.episodeNumber > 0) {
+            const position = `S${String(maxEpisode.seasonNumber).padStart(2, '0')}E${String(maxEpisode.episodeNumber).padStart(2, '0')}`;
+            title = [maxEpisode.seriesTitle, position].filter(Boolean).join(' — ');
+        } else if (amazonEpisode?.status === 'resolved') {
             const position = amazonEpisode.seasonNumber > 0 && amazonEpisode.episodeNumber > 0
                 ? `S${String(amazonEpisode.seasonNumber).padStart(2, '0')}E${String(amazonEpisode.episodeNumber).padStart(2, '0')}`
                 : '';
@@ -624,8 +810,13 @@ async function runCapturedCommandWithCompanion({ result, select, command, keyStr
         } else if (isBBCIPlayer) {
             title = activeBBCIPlayerTitle || 'BBC iPlayer';
         } else {
+            const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+            const activeTabTitle = mediaTitleFromBrowserTab(activeTab?.title);
+            if (activeTabTitle) {
+                title = activeTabTitle;
+            }
             try {
-                title = new URL(result.url).hostname;
+                if (!activeTabTitle) title = new URL(result.url).hostname;
             } catch {
                 // Keep the generic title when the captured page URL is unavailable.
             }
@@ -1023,7 +1214,14 @@ async function createCommand(json, key_string = '', outputDirectory = null) {
     const useSingleQuotes = await SettingsManager.getUseSingleQuotes();
     const executableName = await SettingsManager.getExecutableName();
     const useShakaPackager = await SettingsManager.getUseShakaPackager();
-    const additionalArgs = await SettingsManager.getAdditionalArguments();
+    const rawAdditionalArgs = await SettingsManager.getAdditionalArguments();
+    const subtitlePreference = await SettingsManager.getSubtitlePreference();
+    const additionalArgs = applyPreferredSubtitleLanguage(
+        rawAdditionalArgs,
+        subtitlePreference.language,
+        subtitlePreference.onlyPreferredLanguage,
+        useSingleQuotes,
+    );
     const metadataGetterType = await SettingsManager.getSelectedMetadataGetter();
     const metadataGetterConfig = await getStoredMetadataGetterConfig(metadataGetterType);
     if (metadataGetterType === 'mme') {
@@ -1082,6 +1280,7 @@ async function refreshGeneratedCommands() {
 }
 
 async function appendLog(result) {
+    if (!await captureBelongsToActiveTab(result)) return;
     if (isBBCIPlayerEpisodePage(result.url)) {
         // BBC iPlayer is downloaded only through its dedicated getter card.
         // Do not expose the intercepted clear manifest as an N_m3u8DL-RE job.
@@ -1092,6 +1291,20 @@ async function appendLog(result) {
         /^https?:\/\/(?:www\.|play\.)?(?:hbo)?max\.com\/video\/watch\/([0-9a-f-]{36})(?:\/|$)/i,
     )?.[1]?.toLowerCase() || '';
     const protectedPssh = result.type === 'PUBLIC' ? '' : String(result.pssh_data || '');
+    const captureId = String(result.captureId || '');
+    const resultTabId = Number.isInteger(result.tabId) ? result.tabId : -1;
+    if (result.type !== 'PUBLIC') {
+        for (const entry of key_container.querySelectorAll('.log-container[data-public="true"]')) {
+            const sameCapture = captureId && entry.dataset.captureId === captureId;
+            const sameTabProvider = resultTabId >= 0
+                && Number(entry.dataset.tabId) === resultTabId
+                && entry.dataset.provider === providerFamily(result.url);
+            if (sameCapture || sameTabProvider) entry.remove();
+        }
+    }
+    if (captureId) {
+        key_container.querySelector(`[data-capture-id="${CSS.escape(captureId)}"]`)?.remove();
+    }
     if (protectedPssh) {
         const priorCapture = [...key_container.querySelectorAll('.log-container')]
             .find((entry) => entry.dataset.capturePssh === protectedPssh);
@@ -1111,6 +1324,10 @@ async function appendLog(result) {
 
     const logContainer = document.createElement('div');
     logContainer.classList.add('log-container');
+    logContainer.dataset.captureId = captureId;
+    logContainer.dataset.tabId = String(resultTabId);
+    logContainer.dataset.provider = providerFamily(result.url);
+    logContainer.dataset.public = String(isPublicMedia);
     if (protectedPssh) logContainer.dataset.capturePssh = protectedPssh;
     if (maxEpisodeId) {
         logContainer.dataset.maxEpisodeId = maxEpisodeId;
@@ -1166,6 +1383,7 @@ async function appendLog(result) {
                     subtitles: result.subtitles || [],
                     pageUrl: result.url,
                     maxMetadataDetailUrl: result.maxMetadataDetailUrl || '',
+                    maxEpisodeIdentity: result.maxEpisodeIdentity || null,
                     disneyMetadataDetailUrl: result.disneyMetadataDetailUrl || '',
                     amazonEpisodeDetailUrl: result.amazonEpisodeIdentity?.detailUrl || '',
                     amazonEpisodeIdentity: result.amazonEpisodeIdentity || null,
@@ -1254,9 +1472,13 @@ document.addEventListener('DOMContentLoaded', async function () {
     use_single_quotes.checked = await SettingsManager.getUseSingleQuotes();
     downloader_name.value = await SettingsManager.getExecutableName();
     downloader_args.value = await SettingsManager.getAdditionalArguments();
+    const subtitlePreference = await SettingsManager.getSubtitlePreference();
+    preferred_subtitle_language.value = subtitlePreference.language;
+    only_preferred_subtitle_language.checked = subtitlePreference.onlyPreferredLanguage;
     metadata_getter_type.value = await SettingsManager.getSelectedMetadataGetter();
     await loadSelectedMetadataGetterConfig();
     paramountPlusSettings = normalizeParamountPlusSettings(await SettingsManager.getParamountPlusSettings());
+    netflixSettings = normalizeNetflixSettings(await SettingsManager.getNetflixSettings());
     bbcIPlayerSettings = normalizeBBCIPlayerSettings(await SettingsManager.getBBCIPlayerSettings());
     mountBBCIPlayerSettings(
         document.getElementById('bbc-iplayer-normal-settings-fields'),
@@ -1277,9 +1499,28 @@ document.addEventListener('DOMContentLoaded', async function () {
         },
         { hiddenKeys: ['wanted', 'latestEpisode'] },
     );
+    mountNetflixSettings(
+        document.getElementById('netflix-normal-settings-fields'),
+        netflixSettings,
+        async (next) => {
+            netflixSettings = normalizeNetflixSettings(next);
+            document.getElementById('netflix-normal-preview').textContent = [
+                ...buildNetflixArguments({ ...netflixSettings, wanted: '', latestEpisode: false }),
+                'NF', ...buildNetflixServiceArguments(netflixSettings),
+            ].join(' ');
+            await SettingsManager.saveNetflixSettings(netflixSettings);
+        },
+        { hiddenKeys: ['wanted', 'latestEpisode'] },
+    );
+    document.getElementById('netflix-normal-preview').textContent = [
+        ...buildNetflixArguments({ ...netflixSettings, wanted: '', latestEpisode: false }),
+        'NF', ...buildNetflixServiceArguments(netflixSettings),
+    ].join(' ');
+    document.getElementById('netflix-normal-run').addEventListener('click', runNetflixNormal);
     document.getElementById('paramountplus-normal-preview').textContent = buildParamountPlusNormalArguments(paramountPlusSettings).join(' ');
     document.getElementById('paramountplus-normal-run').addEventListener('click', runParamountPlusNormal);
     await refreshParamountPlusNormalMode();
+    await refreshNetflixNormalMode();
     await refreshBBCIPlayerNormalMode();
     SettingsManager.setSelectedDeviceType(await SettingsManager.getSelectedDeviceType());
     await DeviceManager.loadSetAllWidevineDevices();

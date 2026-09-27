@@ -10,6 +10,7 @@ import {
     createProviderIdentitySaveNameArgument,
     getCrunchyrollDetailLink,
     getDisneyPlusEpisodeDetailLink,
+    getDisneyPlusMetadataLink,
     getMaxCanonicalMetadataLink,
     getPBSKidsEpisodeDetailLink,
     resolveLPMAEGDetailLink,
@@ -53,16 +54,18 @@ test('the optional individual detail link deliberately overrides the current pag
 });
 
 test('Disney+ play page becomes an exact-file MME episode handoff', () => {
+    const entityUrl = 'https://www.disneyplus.com/browse/entity-ad5f6c58-8513-4de1-8420-350ce867ffdd';
     assert.equal(getDisneyPlusEpisodeDetailLink(DISNEY_EPISODE_URL), DISNEY_EPISODE_URL);
+    assert.equal(getDisneyPlusMetadataLink(DISNEY_EPISODE_URL), entityUrl);
     assert.equal(
         resolveMMEDetailLink({ detailLink: 'https://www.disneyplus.com/browse/entity-series' }, DISNEY_EPISODE_URL),
-        DISNEY_EPISODE_URL,
+        entityUrl,
     );
     const command = createMMEHandoffCommand({
         detailLink: '',
         projectFolder: '/Users/test/MME',
     }, '/Volumes/Media/Disney', DISNEY_EPISODE_URL);
-    assert.match(command, new RegExp(`--detail-link '${DISNEY_EPISODE_URL}'`));
+    assert.match(command, new RegExp(`--detail-link '${entityUrl}'`));
     assert.match(command, /--media-folder "\$mediafab_media_file"/);
 });
 

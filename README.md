@@ -5,7 +5,7 @@
 <h1 align="center">MediaFab</h1>
 
 <p align="center">
-  A local browser-extension workflow for turning fresh playback captures into complete N_m3u8DL-RE commands, full subtitle sidecars, optional metadata and extras, and carefully sequenced single or queued media jobs.
+  A local browser-extension workflow for turning fresh playback captures into complete N_m3u8DL-RE commands, full subtitle sidecars, and optional metadata and extras.
 </p>
 
 <p align="center">
@@ -90,15 +90,17 @@ Since the original fork, MediaFab has added:
   links, season and episode selection, one-at-a-time fresh browser capture, and
   reuse of the normal command builder rather than a separate approximation.
   Queue Mode catalogue loading currently works for Amazon Prime
-  Video, BBC iPlayer, Crunchyroll, Disney+, HBO Max, Paramount+, and PBS KIDS.
+  Video, BBC iPlayer, Crunchyroll, Disney+, HBO Max, Netflix, Paramount+, and
+  PBS KIDS.
   BBC iPlayer selections run through the separately installed iPlayer Media
-  and Extras Getter; HBO Max
-  catalogue jobs preserve exact episode UUIDs from the public show catalogue
-  through playback capture and pass the canonical public show link to each
-  exact-file metadata handoff. Paramount+ delegates a whole movie or complete
-  series to a locally configured external backend; Amazon Prime jobs preserve
-  an exact per-episode playback identity and stabilize ad, trailer, manifest,
-  and key activity before command creation; and
+  and Extras Getter. HBO Max catalogue jobs preserve exact episode UUIDs and
+  player routes, wait through the opening bumper, and dispatch the first
+  complete sparkled command exactly once through MediaFab Companion. Netflix
+  loads complete provider-confirmed available episode catalogues and excludes
+  unreleased episodes. Netflix and Paramount+ delegate selected media to
+  locally configured external backends. Amazon Prime jobs preserve an exact
+  per-episode playback identity and stabilize ad, trailer, manifest, and key
+  activity before command creation; and
 - Destination-aware media handoff and safe reuse of existing series folders,
   including year-qualified folder names, without guessing between ambiguous
   matches.
@@ -127,18 +129,23 @@ The extension provides two related workflows:
 
 - **Normal workflow** — capture and handle the media playing in the current tab,
   run an open BBC iPlayer episode through iPlayer Media and Extras Getter, or
-  run the open Paramount+ show, movie, or episode through its configured local
-  backend without playback capture.
+  run the open Netflix or Paramount+ title through its configured local backend
+  without playback capture.
 - **Queue Mode** — select discovered episodes or enter playing-page links
   manually, then process them sequentially through a dedicated browser tab and
   MediaFab Companion.
 
 Browser-capture jobs in both workflows use the same normal command builder.
-Paramount+ uses the same structured external-backend job and settings model in
-normal and Queue Mode instead of an N_m3u8DL-RE command. BBC iPlayer uses the
+Netflix and Paramount+ use the same structured external-backend job and
+settings model in normal and Queue Mode instead of an N_m3u8DL-RE command. BBC
+iPlayer uses the
 same MediaFab destination, picker, live queue, and Companion handoff while its
 clear-stream download, subtitles, metadata, artwork, and organization remain
 owned by iPlayer Media and Extras Getter.
+
+Netflix requests the original audio and English audio by default. When the
+original language is English, the backend keeps the single English selection
+instead of requesting a duplicate track.
 
 MediaFab runs locally. It is not a hosted download service, does not download
 media by itself, does not provide Widevine device files, and does not grant
@@ -154,7 +161,7 @@ media you own or are explicitly authorized to access.
 | Protected media | Preserves the upstream Widevine challenge/license and content-key workflow. |
 | Public media | Captures supported HLS, DASH, Smooth Streaming, and verified direct MP4 playback sources without requiring a content key. |
 | Request context | Carries current headers, authorization, cookies, referer information, and keys into the generated command when available. |
-| Media choices | Keeps container, video quality, audio, subtitles, Shaka Packager, logging, and additional N_m3u8DL-RE arguments under user control. |
+| Media choices | Keeps container, video quality, audio, preferred subtitle language, Shaka Packager, logging, and additional N_m3u8DL-RE arguments under user control. |
 | External subtitles | Detects subtitle files and subtitle-specific API/manifest data, preserves required headers, converts supported text formats to SRT, and uses Jellyfin-ready filenames. |
 | Completion | Waits for video, subtitles, cleanup, and an enabled metadata handoff before considering a command complete. |
 | Queue processing | Runs one episode at a time and does not open simultaneous download jobs. |
@@ -189,9 +196,9 @@ metadata chain, and then allows the next episode capture to begin.
 Protected records have a sparkle icon beside their URL and display their PSSH
 and keys. Public records do not have the sparkle; they provide a no-key command
 and show a detected runtime when the manifest supplies enough information.
-Paramount+ is intentionally not handled through MediaFab's browser-capture
-path. On an open Paramount+ show, movie, or episode page, the popup adds
-Paramount+ Download Options and a Run button that hands the public URL to the
+Netflix and Paramount+ are intentionally not handled through MediaFab's
+browser-capture path. On an open supported title page, the popup adds the
+provider's backend options and a Run button that hands the public URL to the
 locally configured backend through the Companion.
 On an open BBC iPlayer episode, the popup instead shows BBC iPlayer options and
 a Run button for the separately installed iPlayer Media and Extras Getter. A
@@ -205,8 +212,8 @@ The popup's **Queue** button opens the full **Queue Mode** page.
 
 - **Load a Series from a Link Mode** supports season and episode
   discovery from a single supported series or episode link. Amazon Prime Video,
-  BBC iPlayer, Crunchyroll, Disney+, HBO Max, Paramount+, and PBS KIDS are
-  compatible with Queue Mode. A separate public detail link is not needed when using this mode.
+  BBC iPlayer, Crunchyroll, Disney+, HBO Max, Netflix, Paramount+, and PBS KIDS
+  are compatible with Queue Mode. A separate public detail link is not needed when using this mode.
 - **Manual Queue Creation Mode** accepts any number of playing-page links for
   providers that do not yet have catalogue support. Every item has
   its own optional detail-link field. Keep items from the same series together;
@@ -216,15 +223,18 @@ The popup's **Queue** button opens the full **Queue Mode** page.
 - Season, episode, and Select All controls determine which episodes are added
   before processing begins.
 - **Live Queue** shows the current job, completed jobs, failures, and overall
-  progress while the selected episodes are processed. Paramount+ appears as
-  one complete-title job: a show job delegates all seasons and episodes to its
-  configured backend.
+  progress while the selected episodes are processed. Netflix and Paramount+
+  use one backend job for the selected title or episode range. A Netflix title
+  or exact watch link resolves its parent series and complete currently
+  available episode catalogue when Netflix exposes a provider-confirmed
+  relationship. Unreleased episodes are excluded, and an incomplete catalogue
+  fails closed instead of guessing episode identities.
 
 ### Process the Queue
 
 1. Choose the destination.
-2. Configure the visible media and subtitle settings. Paramount+ shows its
-   backend-specific settings instead of N_m3u8DL-RE settings. BBC iPlayer shows
+2. Configure the visible media and subtitle settings. Netflix and Paramount+
+   show backend-specific settings instead of N_m3u8DL-RE settings. BBC iPlayer shows
    its getter folder, BBC quality, and subtitle settings instead.
 3. Optionally configure Media Metadata and Extras Getter or Live Performance
    Metadata and Extras Getter.
@@ -238,6 +248,12 @@ dispatches it immediately, and waits for the command's real exit status before
 advancing. External-backend jobs do not open that tab or wait for browser
 playback; the Companion launches their structured local argv directly and
 still waits for the real exit status before advancing.
+
+HBO Max Queue Mode resolves and preserves each exact episode player route,
+waits through the opening bumper, and consumes the same first complete
+sparkled capture shown by the normal workflow. The launch is claimed
+atomically, so multiple open Queue Mode pages cannot dispatch the same capture
+into duplicate Terminal jobs.
 
 BBC iPlayer jobs also skip browser capture. MediaFab passes each selected exact
 `/iplayer/episode/<PID>` URL to iPlayer Media and Extras Getter, waits for that
@@ -296,8 +312,8 @@ The Companion:
 
 ### Local External Backends
 
-Paramount+ normal and Queue modes require an external backend configured only
-on the local machine. MediaFab sends the Companion a backend identifier, the
+Netflix and Paramount+ normal and Queue modes require external backends
+configured only on the local machine. MediaFab sends the Companion a backend identifier, the
 public source URL, selected destination, and validated public media choices;
 it never stores or sends a backend command, credential, private service
 address, device file, or proxy setting.
@@ -306,10 +322,12 @@ The Companion reads `local-backends.json` from its own folder. That file is
 gitignored and must have mode `600`, which means only the file's owner can read
 or change it; other local accounts receive no access. Each backend is a
 structured argv list, not a shell command. The supported placeholders are
-`{source_url}`, `{destination}`, and `{media_options}`. The media-options
+`{source_url}`, `{destination}`, `{media_options}`, and optional
+`{service_options}`. The media-options
 placeholder expands MediaFab's validated GUI choices into separate arguments;
 place it where the backend expects its global download options, before a
-service identifier when the command uses one. For example:
+service identifier when the command uses one. The service-options placeholder
+expands provider-specific options after that identifier. For example:
 
 ```json
 {
@@ -348,22 +366,26 @@ allowlist before the Companion adds it to the structured argv.
 Unshackle cover images are normally muxed into the MKV as attachments and its
 temporary image files are cleaned afterward. That is embedded cover art, not a
 separate poster or NFO set. When Media Metadata and Extras Getter is enabled, a
-private local post-script runs synchronously after each Paramount+ file reaches
+private local post-script runs synchronously after each Netflix or Paramount+ file reaches
 its final path. It passes Media Metadata and Extras Getter the exact final file
-and the already loaded Paramount+ show, movie, or episode URL before the backend
+and the already loaded provider title URL before the backend
 advances. No separate detail link is required.
 
 ## Subtitles
 
 MediaFab treats separately captured subtitle files as part of the completed
-media job.
+media job. Normal and Queue Mode command options include a preferred-language
+selector and an option to download only that language when it is available.
+Language-family matching treats regional variants such as `en-US` and `en-GB`
+as English.
 
 - Request headers are retained for authenticated, short-lived subtitle URLs.
 - VTT and other supported text tracks are converted to SRT with FFmpeg.
 - Sidecars use the completed video stem and a language suffix.
 - Repeated captures and equivalent VTT/SRT representations are collapsed.
 - A directly observed browser subtitle is preferred over an inferred duplicate.
-- Queue Mode retains one best full track per language.
+- When preferred-language-only selection is off, Queue Mode can retain the
+  chosen broader set of available full tracks.
 - Tiny signs, title-card, and forced-only tracks are not retained as the full
   subtitle when a real full-language track is available.
 - Subtitle and work-folder cleanup occurs before the metadata handoff.
@@ -385,13 +407,10 @@ episode `/detail/...` page when MediaFab has resolved it and otherwise pass the
 current Prime page for Media Metadata and Extras Getter to resolve. Every
 handoff passes the final existing media file only after download, correction or
 remuxing, subtitle handling, and cleanup. Manual detail-link overrides remain
-available when needed. Paramount+ uses the loaded public URL as its Media
-Metadata and Extras Getter catalogue identity and hands over each exact
-completed file.
-
-Netflix support is metadata-only. Media Metadata and Extras Getter can use
-supported public Netflix title data, but MediaFab does not currently provide a
-working Netflix download or Queue Mode catalogue route.
+available when needed. Netflix and Paramount+ use the loaded public URL as
+their Media Metadata and Extras Getter catalogue identity and hand over each exact completed file.
+Netflix series organization remains fail-closed when its public title data does
+not expose exact episode identities.
 
 BBC iPlayer follows a separate route: the required iPlayer Media and Extras
 Getter performs the clear-stream download and its own metadata, artwork, and

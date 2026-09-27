@@ -42,6 +42,13 @@ export function getDisneyPlusEpisodeDetailLink(pageUrl) {
     );
 }
 
+export function getDisneyPlusMetadataLink(pageUrl) {
+    const playUrl = getDisneyPlusEpisodeDetailLink(pageUrl);
+    if (!playUrl) return '';
+    const id = new URL(playUrl).pathname.match(/\/play\/([0-9a-f-]+)(?:\/|$)/i)?.[1];
+    return id ? `https://www.disneyplus.com/browse/entity-${id.toLowerCase()}` : '';
+}
+
 export function getMaxEpisodeDetailLink(pageUrl) {
     return getMatchingPageUrl(
         pageUrl,
@@ -200,7 +207,7 @@ export function resolveMMEDetailLink(config, pageUrl = '', amazonEpisodeDetailUr
         return getMaxCanonicalMetadataLink(config.detailLink) || maxPlayback;
     }
     return getCrunchyrollDetailLink(pageUrl)
-        || getDisneyPlusEpisodeDetailLink(pageUrl)
+        || getDisneyPlusMetadataLink(pageUrl)
         || getParamountPlusEpisodeDetailLink(pageUrl)
         || getPBSKidsEpisodeDetailLink(pageUrl)
         || getBBCIPlayerEpisodeDetailLink(pageUrl)
@@ -237,9 +244,18 @@ export function createCrunchyrollMediaResolutionCommand(outputDirectory) {
         '\\(', predicates, '\\)', '-newer "$mediafab_download_marker"', '-print',
     ].join(' ');
     return [
-        `mediafab_media_files=("\${(@f)\$(${findCommand})}")`,
-        'if (( ${#mediafab_media_files[@]} != 1 )); then printf \'%s\\n\' \'MediaFab note: Could not identify exactly one newly completed video for the metadata handoff.\' >&2; false; else mediafab_media_file="${mediafab_media_files[1]}"; fi',
-    ].join(' && ');
+        '() {',
+        'emulate -L zsh;',
+        'local -a mediafab_media_files mediafab_marker_files;',
+        'local mediafab_candidate;',
+        `mediafab_media_files=("\${(@f)\$(${findCommand})}");`,
+        'mediafab_marker_files=();',
+        'for mediafab_candidate in "${mediafab_media_files[@]}"; do if [[ "${mediafab_candidate:t}" == *"${mediafab_download_marker:t}"* ]]; then mediafab_marker_files+=("$mediafab_candidate"); fi; done;',
+        'if (( ${#mediafab_marker_files[@]} == 1 )); then mediafab_media_files=("${mediafab_marker_files[1]}"); fi;',
+        'if (( ${#mediafab_media_files[@]} != 1 )); then printf \'%s\\n\' \'MediaFab note: Could not identify exactly one newly completed video for the metadata handoff.\' >&2; return 1; fi;',
+        'typeset -g mediafab_media_file="${mediafab_media_files[1]}";',
+        '}',
+    ].join(' ');
 }
 
 export function createMMEHandoffCommand(config, outputDirectory, pageUrl = '', amazonEpisodeDetailUrl = '') {

@@ -9,6 +9,12 @@ import {
     normalizeParamountPlusSettings,
 } from './paramountplus-settings.mjs';
 import {
+    DEFAULT_NETFLIX_SETTINGS,
+    buildNetflixArguments,
+    buildNetflixServiceArguments,
+    normalizeNetflixSettings,
+} from './netflix-settings.mjs';
+import {
     DEFAULT_BBC_IPLAYER_SETTINGS,
     buildBBCIPlayerCommand,
     normalizeBBCIPlayerSettings,
@@ -21,12 +27,16 @@ export const DEFAULT_MULTI_MODE_SETTINGS = Object.freeze({
     container: 'mkv',
     videoMode: '1080',
     audioMode: 'best',
+    preferredAudioLanguage: 'en',
     subtitleMode: 'all',
+    preferredSubtitleLanguage: 'en',
+    onlyPreferredSubtitleLanguage: true,
     useShakaPackager: true,
     externalSubtitles: true,
     keepDownloaderLog: false,
     additionalArguments: '',
     paramountplus: DEFAULT_PARAMOUNTPLUS_SETTINGS,
+    netflix: DEFAULT_NETFLIX_SETTINGS,
     bbciplayer: DEFAULT_BBC_IPLAYER_SETTINGS,
     metadata: {
         enabled: false,
@@ -56,13 +66,19 @@ export function normalizeMultiModeSettings(value = {}) {
     } = value;
     const metadata = value.metadata || {};
     const companion = value.companion || {};
+    const legacyEnglishOnly = value.subtitleMode === 'english';
     return {
         ...DEFAULT_MULTI_MODE_SETTINGS,
         ...supportedValues,
         useShakaPackager: value.useShakaPackager !== false,
         externalSubtitles: value.externalSubtitles !== false,
         keepDownloaderLog: value.keepDownloaderLog === true,
+        subtitleMode: legacyEnglishOnly ? 'all' : (value.subtitleMode || DEFAULT_MULTI_MODE_SETTINGS.subtitleMode),
+        preferredAudioLanguage: value.preferredAudioLanguage || 'en',
+        preferredSubtitleLanguage: value.preferredSubtitleLanguage || 'en',
+        onlyPreferredSubtitleLanguage: legacyEnglishOnly || value.onlyPreferredSubtitleLanguage !== false,
         paramountplus: normalizeParamountPlusSettings(value.paramountplus),
+        netflix: normalizeNetflixSettings(value.netflix),
         bbciplayer: normalizeBBCIPlayerSettings(value.bbciplayer),
         metadata: {
             ...DEFAULT_MULTI_MODE_SETTINGS.metadata,
@@ -102,14 +118,18 @@ export function buildDownloaderArguments(settings) {
 
     if (normalized.audioMode === 'none') {
         args.push('-da', 'all');
+    } else if (normalized.audioMode === 'best') {
+        const language = String(normalized.preferredAudioLanguage || 'en').toLowerCase();
+        args.push('-sa', `lang=^${language}(-.*)?$:for=best`);
     } else {
         args.push('-sa', normalized.audioMode);
     }
 
     if (normalized.subtitleMode === 'none') {
         args.push('-ds', 'all');
-    } else if (normalized.subtitleMode === 'english') {
-        args.push('-ss', 'lang=en:for=best');
+    } else if (normalized.onlyPreferredSubtitleLanguage) {
+        const language = String(normalized.preferredSubtitleLanguage || 'en').toLowerCase();
+        args.push('-ss', `lang=^${language}(-.*)?$:for=best`);
     } else {
         args.push('-ss', normalized.subtitleMode);
     }
@@ -167,11 +187,31 @@ export function createCrunchyrollExistingEpisodeGuard(job, command) {
     const predicates = videoExtensions
         .map((extension) => `-iname ${quoteShellArgument(`*${safeIdentity}*.${extension}`)}`)
         .join(' -o ');
+    const seriesTitle = String(job.seriesTitle || '')
+        .replace(/[/:?*"<>|\\]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const seasonNumber = Number(job.seasonNumber);
+    const episodeNumber = Number(job.episodeNumber);
+    const jellyfinPredicates = job.provider === 'crunchyroll'
+        && seriesTitle && seasonNumber > 0 && episodeNumber > 0
+        ? videoExtensions.flatMap((extension) => {
+            const season = `S${String(seasonNumber).padStart(2, '0')}`;
+            const episode = `${season}E${String(episodeNumber).padStart(2, '0')}`;
+            return [
+                `-ipath ${quoteShellArgument(`*/${seriesTitle}/${season}/${episode} *.${extension}`)}`,
+                `-ipath ${quoteShellArgument(`*/${seriesTitle} (????)/${season}/${episode} *.${extension}`)}`,
+                `-ipath ${quoteShellArgument(`*/${seriesTitle} (????-????)/${season}/${episode} *.${extension}`)}`,
+                `-ipath ${quoteShellArgument(`*/${seriesTitle} (????-)/${season}/${episode} *.${extension}`)}`,
+            ];
+        }).join(' -o ')
+        : '';
+    const allPredicates = jellyfinPredicates ? `${predicates} -o ${jellyfinPredicates}` : predicates;
     return [
         '() {',
         'emulate -L zsh;',
         'local mediafab_existing_episode;',
-        `mediafab_existing_episode=$(find ${quoteShellArgument(destination)} -type f \\( ${predicates} \\) -print -quit 2>/dev/null);`,
+        `mediafab_existing_episode=$(find ${quoteShellArgument(destination)} -type f \\( ${allPredicates} \\) -print -quit 2>/dev/null);`,
         'if [[ -n "$mediafab_existing_episode" ]]; then',
         'printf \'%s\\n\' "MediaFab note: Queue skipped existing episode: $mediafab_existing_episode";',
         'else',
@@ -222,8 +262,8 @@ export function buildQueueMediaCommand(job, capture, {
     const keys = (capture?.keys || []).filter((key) => key?.kid && key?.k);
     const keyString = keys.map((key) => `--key ${key.kid}:${key.k}`).join(' ');
     const capturedSubtitles = job.externalSubtitles ? (capture?.subtitles || []) : [];
-    const selectedSubtitles = job.subtitleMode === 'english'
-        ? filterExternalSubtitlesByLanguage(capturedSubtitles, 'en')
+    const selectedSubtitles = job.onlyPreferredSubtitleLanguage
+        ? filterExternalSubtitlesByLanguage(capturedSubtitles, job.preferredSubtitleLanguage || 'en')
         : capturedSubtitles;
     const amazonEpisodeDetailUrl = resolveAmazonPrimeQueueEpisode(job, capture);
     const explicitMetadataDetailLink = job.detailLinkIsOverride ? job.detailUrl : '';
@@ -242,6 +282,7 @@ export function buildQueueMediaCommand(job, capture, {
             maxContentDurationSeconds: manifest.maxContentDurationSeconds || null,
             maxVideoTracks: manifest.maxVideoTracks || [],
             maxAudioTracks: manifest.maxAudioTracks || [],
+            manifestBodyBase64: manifest.manifestBodyBase64 || '',
         },
         keyString,
         useSingleQuotes,
@@ -384,7 +425,7 @@ export function getSelectionState(episodes = []) {
 export function buildBatchJobs(catalog, settings) {
     const normalized = normalizeMultiModeSettings(settings);
     const selectedEpisodes = getSelectedEpisodes(catalog);
-    if (catalog?.provider === 'paramountplus' && catalog?.mediaKind === 'series' && catalog?.externalBackend) {
+    if (['paramountplus', 'netflix'].includes(catalog?.provider) && catalog?.mediaKind === 'series' && catalog?.externalBackend) {
         if (selectedEpisodes.length === 0) return [];
         const totalEpisodes = (catalog.seasons || []).reduce(
             (total, season) => total + (season.episodes || []).length,
@@ -395,9 +436,11 @@ export function buildBatchJobs(catalog, settings) {
             : selectedEpisodes.map((episode) =>
                 `S${String(episode.seasonNumber).padStart(2, '0')}E${String(episode.episodeNumber).padStart(2, '0')}`
             ).join(',');
+        const provider = catalog.provider;
+        const providerSettings = provider === 'netflix' ? normalized.netflix : normalized.paramountplus;
         return [{
-            id: `${Date.now()}-0-paramountplus-series`,
-            provider: 'paramountplus',
+            id: `${Date.now()}-0-${provider}-series`,
+            provider,
             seriesTitle: catalog.seriesTitle,
             seasonNumber: null,
             episodeNumber: null,
@@ -408,8 +451,13 @@ export function buildBatchJobs(catalog, settings) {
             detailUrl: catalog.sourceUrl,
             sourceUrl: catalog.sourceUrl,
             executionMode: 'external-backend',
-            backendId: 'paramountplus',
-            backendArguments: buildParamountPlusArguments({ ...normalized.paramountplus, wanted }),
+            backendId: provider,
+            backendArguments: provider === 'netflix'
+                ? buildNetflixArguments({ ...providerSettings, wanted })
+                : buildParamountPlusArguments({ ...providerSettings, wanted }),
+            backendServiceArguments: provider === 'netflix'
+                ? buildNetflixServiceArguments(providerSettings)
+                : [],
             amazonEpisodeIdentity: null,
             destination: normalized.destination,
             outputDirectory: normalized.destination,
@@ -417,6 +465,9 @@ export function buildBatchJobs(catalog, settings) {
             additionalArguments: normalized.additionalArguments,
             useShakaPackager: normalized.useShakaPackager,
             externalSubtitles: normalized.externalSubtitles,
+            preferredSubtitleLanguage: normalized.preferredSubtitleLanguage,
+            preferredAudioLanguage: normalized.preferredAudioLanguage,
+            onlyPreferredSubtitleLanguage: normalized.onlyPreferredSubtitleLanguage,
             subtitleMode: normalized.subtitleMode,
             metadata: {
                 ...normalized.metadata,
@@ -441,7 +492,12 @@ export function buildBatchJobs(catalog, settings) {
             executionMode: episode.executionMode || 'browser-capture',
             backendId: episode.backendId || '',
             backendArguments: episode.executionMode === 'external-backend'
-                ? buildParamountPlusArguments(normalized.paramountplus)
+                ? episode.backendId === 'netflix'
+                    ? buildNetflixArguments(normalized.netflix)
+                    : buildParamountPlusArguments(normalized.paramountplus)
+                : [],
+            backendServiceArguments: episode.backendId === 'netflix'
+                ? buildNetflixServiceArguments(normalized.netflix)
                 : [],
             bbciplayer: episode.executionMode === 'local-command'
                 ? { ...normalized.bbciplayer }
@@ -455,6 +511,9 @@ export function buildBatchJobs(catalog, settings) {
             additionalArguments: normalized.additionalArguments,
             useShakaPackager: normalized.useShakaPackager,
             externalSubtitles: normalized.externalSubtitles,
+            preferredSubtitleLanguage: normalized.preferredSubtitleLanguage,
+            preferredAudioLanguage: normalized.preferredAudioLanguage,
+            onlyPreferredSubtitleLanguage: normalized.onlyPreferredSubtitleLanguage,
             subtitleMode: normalized.subtitleMode,
             metadata: episode.executionMode === 'local-command'
                 ? { ...normalized.metadata, enabled: false }

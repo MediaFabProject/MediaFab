@@ -13,6 +13,11 @@ before it is committed.
 
 ### Added
 
+- Add Netflix individual and Queue Mode through the locally configured
+  external backend. Use Netflix's public embedded catalogue for exact season,
+  episode, and title identities, keep partial series catalogues fail-closed,
+  and request original plus English audio by default without duplicating an
+  English original track.
 - Add HBO Max to the optional metadata-provider badge and Queue Mode catalogue
   discovery. Public `/show/<UUID>` links now populate the normal season and
   episode picker, and each job retains its exact episode UUID player link.
@@ -149,6 +154,30 @@ before it is committed.
 
 ### Changed
 
+- Publish HBO Max Queue Mode's complete keyed programme capture immediately
+  and arm capture ownership before Firefox begins navigation. Carry the full
+  sparkled capture on the same command-ready event Queue Mode already receives,
+  launch it before optional queue rendering, and retain HBO Max identity from
+  its exact player URL if an intermediate job response omits the provider. This
+  removes the second background lookup from the primary launch path. Keep the
+  ready-capture poll only as a fallback for older or incomplete events.
+- Keep HBO Max Queue Mode on its exact player route without automatic reloads
+  or synthetic Play requests. Cancel every retry timer as soon as its sparkled
+  command is ready so the opening bumper and programme capture cannot be
+  discarded before Companion dispatch.
+- Dispatch the first fresh sparkled HBO Max log from the active Queue worker
+  directly, using the same first manifest and keys exposed by the normal panel
+  without additional manifest matching or a second ready-state claim.
+- Claim each HBO Max sparkled command atomically before Companion dispatch so
+  multiple open Queue Mode pages cannot launch duplicate Terminal jobs. Release
+  the claim only when Companion launch itself fails, allowing a safe retry.
+- Load Netflix Queue catalogues from the public title page first, then use the
+  signed-in Netflix member catalogue only when Netflix marks that public
+  GraphQL connection as incomplete. Preserve exact episode identities and
+  availability, exclude unreleased episodes, and continue failing closed
+  instead of guessing any missing catalogue entries.
+- Keep selected Netflix episodes in one backend job while allowing Companion's
+  filtered output to identify each `SxxExx` title as Unshackle advances.
 - Use upstream-style message-property interception only on Amazon Prime Video,
   allowing Amazon's original trusted license event to reach its player while
   MediaFab substitutes the re-signed challenge. All other sites retain the

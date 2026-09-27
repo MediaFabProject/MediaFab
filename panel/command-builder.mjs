@@ -251,8 +251,27 @@ export function getSelectedSubtitleLanguage(additionalArguments = '') {
         /(?:^|\s)(?:-ss|--select-subtitle)(?:\s+|=)(?:"([^"]*)"|'([^']*)'|(\S+))/i
     );
     const selector = match ? (match[1] || match[2] || match[3] || '') : '';
-    const languageMatch = selector.match(/(?:^|:)lang=([a-z]{2,3}(?:[-_][a-z0-9]{2,8})?)(?::|$)/i);
+    const languageMatch = selector.match(/(?:^|:)lang=\^([a-z]{2,3})/i)
+        || selector.match(/(?:^|:)lang=([a-z]{2,3}(?:[-_][a-z0-9]{2,8})?)(?::|$)/i);
     return languageMatch ? normalizeSubtitleLanguage(languageMatch[1]) : '';
+}
+
+export function applyPreferredSubtitleLanguage(
+    additionalArguments = '',
+    language = 'en',
+    onlyPreferredLanguage = true,
+    useSingleQuotes = false,
+) {
+    if (!onlyPreferredLanguage) return String(additionalArguments || '').trim();
+    const normalized = normalizeSubtitleLanguage(language) || 'en';
+    const primary = normalized.split('-')[0];
+    const rewritten = removeDownloaderSelectors(additionalArguments, [
+        '-ss', '--select-subtitle', '-ds', '--drop-subtitle',
+    ]);
+    const selector = normalized === primary
+        ? `lang=^${primary}(-.*)?$:for=best`
+        : `lang=^${normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$:for=best`;
+    return `${rewritten} -ss ${quoteCommandValue(selector, useSingleQuotes)}`.trim();
 }
 
 function createSubtitleSpinnerFunction() {
@@ -506,6 +525,10 @@ function createWorkDirectoryCleanupCommand(outputDirectory, quoteChar) {
     ].join(' ');
 }
 
+function createLocalTemporaryDirectoryCommand() {
+    return 'mediafab_temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/mediafab-download.XXXXXX")';
+}
+
 function createCompletionCommand(quoteChar) {
     return `printf '\\n%s\\n' ${quoteChar}MediaFab note: Complete. Output is ready.${quoteChar}`;
 }
@@ -591,15 +614,25 @@ export function buildNormalMediaCommand({
     const temporarySaveNameArgument = providerIdentity
         ? createProviderIdentitySaveNameArgument(metadata.pageUrl, metadata.amazonEpisodeDetailUrl)
         : '';
-    const videoCommand = [
+    const hasCustomTemporaryDirectory = /(?:^|\s)--tmp-dir(?:\s+|=)/i.test(commandArgs);
+    const managedTemporaryDirectory = hasCustomTemporaryDirectory
+        ? ''
+        : createLocalTemporaryDirectoryCommand();
+    const rawVideoCommand = [
         executableName,
         quoteCommandValue(metadata.url, useSingleQuotes),
         headerString,
         keyString,
-        !metadata.isPublicMedia && useShakaPackager ? '--use-shaka-packager' : '',
+        !metadata.isPublicMedia && isMaxPage(metadata.pageUrl)
+            ? '--decryption-engine MP4DECRYPT'
+            : (!metadata.isPublicMedia && useShakaPackager ? '--use-shaka-packager' : ''),
         temporarySaveNameArgument,
+        managedTemporaryDirectory ? '--tmp-dir "$mediafab_temp_dir"' : '',
         commandArgs,
     ].filter(Boolean).join(' ');
+    const videoCommand = managedTemporaryDirectory
+        ? `() { ${rawVideoCommand}; mediafab_downloader_status=$?; ${managedTemporaryDirectory ? 'rm -rf -- "$mediafab_temp_dir"; ' : ''}return $mediafab_downloader_status; }`
+        : rawVideoCommand;
     const subtitleCommands = createExternalSubtitleCommands(
         subtitles,
         resolvedOutputDirectory,
@@ -620,6 +653,7 @@ export function buildNormalMediaCommand({
         : '';
     const command = [
         needsResolvedMediaFile ? createCrunchyrollDownloadMarkerCommand(resolvedOutputDirectory) : '',
+        managedTemporaryDirectory,
         videoCommand,
         needsResolvedMediaFile ? createCrunchyrollMediaResolutionCommand(resolvedOutputDirectory) : '',
         isCrunchyrollPage(metadata.pageUrl) ? createCrunchyrollTimelineCorrectionCommand() : '',

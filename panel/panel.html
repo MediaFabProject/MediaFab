@@ -91,6 +91,15 @@
             <div class="card-content">
                 <label class="check-control"><input type="checkbox" id="use-shaka"> <span>Use Shaka Packager</span></label>
                 <label class="check-control"><input type="checkbox" id="use-single-quotes"> <span>Use single quotes</span></label>
+                <label class="field-label" for="preferred-subtitle-language">Preferred subtitle language</label>
+                <select id="preferred-subtitle-language">
+                    <option value="en">English</option><option value="es">Spanish</option>
+                    <option value="fr">French</option><option value="de">German</option>
+                    <option value="it">Italian</option><option value="ja">Japanese</option>
+                    <option value="pt">Portuguese</option><option value="nl">Dutch</option>
+                    <option value="ko">Korean</option><option value="zh">Chinese</option>
+                </select>
+                <label class="check-control"><input type="checkbox" id="only-preferred-subtitle-language"> <span>Only download this subtitle language when available</span></label>
                 <label class="field-label" for="downloader-name">Executable name</label>
                 <input type="text" id="downloader-name">
                 <label class="field-label" for="downloader-args">Additional arguments</label>
@@ -173,6 +182,20 @@
                 <div id="bbc-iplayer-normal-settings-fields"></div>
                 <div class="button-row"><button type="button" id="bbc-iplayer-normal-run">Run</button></div>
                 <p id="bbc-iplayer-normal-status" class="handoff-status" role="status"></p>
+            </div>
+        </section>
+
+        <section class="card" id="netflix-normal-card" data-collapsible-section="netflix-detected" hidden>
+            <div class="card-heading">
+                <div><p class="eyebrow">External Backend</p><h2>NF Detected</h2></div>
+                <button type="button" class="collapse-toggle secondary" aria-expanded="true">Hide</button>
+            </div>
+            <div class="card-content">
+                <div id="netflix-normal-settings-fields"></div>
+                <label class="field-label" for="netflix-normal-preview">Backend options</label>
+                <output id="netflix-normal-preview" class="code-preview"></output>
+                <div class="button-row"><button type="button" id="netflix-normal-run">Run</button></div>
+                <p id="netflix-normal-status" class="handoff-status" role="status"></p>
             </div>
         </section>
 

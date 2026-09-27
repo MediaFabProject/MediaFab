@@ -22,6 +22,12 @@ import {
     normalizeParamountPlusSettings,
 } from './paramountplus-settings.mjs';
 import {
+    buildNetflixArguments,
+    buildNetflixServiceArguments,
+    mountNetflixSettings,
+    normalizeNetflixSettings,
+} from './netflix-settings.mjs';
+import {
     mountBBCIPlayerSettings,
     normalizeBBCIPlayerSettings,
 } from './bbc-iplayer-settings.mjs';
@@ -30,7 +36,8 @@ const elements = Object.fromEntries([
     'companion-status', 'darkModeToggle', 'source-link', 'load-link', 'load-status', 'manual-link-list',
     'add-manual-link', 'use-manual-links', 'select-all',
     'catalogue-summary', 'catalogue', 'destination', 'browse-destination',
-    'container', 'video-mode', 'audio-mode', 'subtitle-mode',
+    'container', 'video-mode', 'audio-mode', 'preferred-audio-language', 'subtitle-mode', 'preferred-subtitle-language',
+    'only-preferred-subtitle-language',
     'use-shaka-packager', 'external-subtitles', 'keep-downloader-log', 'additional-arguments', 'argument-preview',
     'metadata-enabled', 'metadata-getter', 'metadata-detail-link', 'metadata-project-folder',
     'clear-metadata-link', 'clear-metadata-setup', 'metadata-description', 'metadata-status',
@@ -38,7 +45,8 @@ const elements = Object.fromEntries([
     'clear-mediafab-companion-setup', 'mediafab-companion-config-status',
     'start-selected', 'pause-queue', 'cancel-current',
     'retry-failed', 'queue-body',
-    'standard-media-options-card', 'paramountplus-options-card', 'paramountplus-settings-fields',
+    'standard-media-options-card', 'netflix-options-card', 'netflix-settings-fields',
+    'netflix-argument-preview', 'paramountplus-options-card', 'paramountplus-settings-fields',
     'paramountplus-argument-preview', 'metadata-detail-link-fields', 'paramountplus-metadata-link-note',
     'bbc-iplayer-options-card', 'bbc-iplayer-settings-fields', 'metadata-card',
 ].map((id) => [id, document.getElementById(id)]));
@@ -54,8 +62,10 @@ let manualLinkValues = [{ playbackUrl: '', detailUrl: '' }];
 let workerTabId = Number.NaN;
 let activeCapture = null;
 let captureTimeout = null;
+let captureReadyPollTimeout = null;
 
 const CAPTURE_TIMEOUT_MS = 120 * 1000;
+const PROTECTED_CAPTURE_RETRY_MS = 30 * 1000;
 const QUEUE_SECTION_STATE_KEY = 'mediafab_queue_section_state';
 
 function setStatus(element, message, kind = '') {
@@ -97,6 +107,7 @@ async function saveSharedCompanionConfig() {
 async function loadSettings() {
     const stored = await chrome.storage.local.get([MULTI_MODE_STORAGE_KEY]);
     const paramountplus = await SettingsManager.getParamountPlusSettings();
+    const netflix = await SettingsManager.getNetflixSettings();
     const bbciplayer = await SettingsManager.getBBCIPlayerSettings();
     const getter = await SettingsManager.getSelectedMetadataGetter();
     const metadata = await getSharedMetadataConfig(getter);
@@ -106,6 +117,7 @@ async function loadSettings() {
         ...(stored[MULTI_MODE_STORAGE_KEY] || {}),
         companion: companionConfig,
         paramountplus,
+        netflix,
         bbciplayer,
     }, getter, metadata);
 }
@@ -121,6 +133,7 @@ async function saveSettings({ syncMetadata = false, syncCompanion = false } = {}
     settings = normalizeMultiModeSettings(settings);
     await chrome.storage.local.set({ [MULTI_MODE_STORAGE_KEY]: settings });
     await SettingsManager.saveParamountPlusSettings(settings.paramountplus);
+    await SettingsManager.saveNetflixSettings(settings.netflix);
     await SettingsManager.saveBBCIPlayerSettings(settings.bbciplayer);
     if (syncMetadata) {
         await saveSharedMetadataConfig();
@@ -137,7 +150,10 @@ function readSettingsFromForm() {
         container: elements.container.value,
         videoMode: elements['video-mode'].value,
         audioMode: elements['audio-mode'].value,
+        preferredAudioLanguage: elements['preferred-audio-language'].value,
         subtitleMode: elements['subtitle-mode'].value,
+        preferredSubtitleLanguage: elements['preferred-subtitle-language'].value,
+        onlyPreferredSubtitleLanguage: elements['only-preferred-subtitle-language'].checked,
         useShakaPackager: elements['use-shaka-packager'].checked,
         externalSubtitles: elements['external-subtitles'].checked,
         keepDownloaderLog: elements['keep-downloader-log'].checked,
@@ -162,7 +178,10 @@ function writeSettingsToForm() {
     elements.container.value = settings.container;
     elements['video-mode'].value = settings.videoMode;
     elements['audio-mode'].value = settings.audioMode;
+    elements['preferred-audio-language'].value = settings.preferredAudioLanguage;
     elements['subtitle-mode'].value = settings.subtitleMode;
+    elements['preferred-subtitle-language'].value = settings.preferredSubtitleLanguage;
+    elements['only-preferred-subtitle-language'].checked = settings.onlyPreferredSubtitleLanguage;
     elements['use-shaka-packager'].checked = settings.useShakaPackager;
     elements['external-subtitles'].checked = settings.externalSubtitles;
     elements['keep-downloader-log'].checked = settings.keepDownloaderLog;
@@ -178,14 +197,21 @@ function writeSettingsToForm() {
 
 function updateSettingsPresentation() {
     const isParamountPlus = catalog?.provider === 'paramountplus';
+    const isNetflix = catalog?.provider === 'netflix';
     const isBBCIPlayer = catalog?.provider === 'bbciplayer';
-    elements['standard-media-options-card'].hidden = isParamountPlus || isBBCIPlayer;
+    elements['standard-media-options-card'].hidden = isParamountPlus || isNetflix || isBBCIPlayer;
+    elements['netflix-options-card'].hidden = !isNetflix;
     elements['paramountplus-options-card'].hidden = !isParamountPlus;
     elements['bbc-iplayer-options-card'].hidden = !isBBCIPlayer;
     elements['metadata-card'].hidden = isBBCIPlayer;
     elements['metadata-detail-link-fields'].hidden = isParamountPlus;
     elements['paramountplus-metadata-link-note'].hidden = !isParamountPlus;
     elements['paramountplus-argument-preview'].textContent = buildParamountPlusArguments(settings.paramountplus).join(' ');
+    elements['netflix-argument-preview'].textContent = [
+        ...buildNetflixArguments(settings.netflix),
+        'NF',
+        ...buildNetflixServiceArguments(settings.netflix),
+    ].join(' ');
     elements['argument-preview'].textContent = formatDownloaderArgumentPreview(settings);
     const isLPMAEG = settings.metadata.getter === 'lpmaeg';
     elements['metadata-description'].textContent = isLPMAEG
@@ -373,6 +399,10 @@ function clearCaptureTimers() {
         clearTimeout(captureTimeout);
         captureTimeout = null;
     }
+    if (captureReadyPollTimeout) {
+        clearTimeout(captureReadyPollTimeout);
+        captureReadyPollTimeout = null;
+    }
 }
 
 async function releaseActiveCapture({ next = true } = {}) {
@@ -403,32 +433,234 @@ async function retryActiveCapture(job, navigationId) {
     if (activeCapture?.navigationId !== navigationId || job.status !== 'capturing') {
         return;
     }
+    if (isMaxQueueJob(job)) {
+        // Max's exact player URL produces its protected command without a
+        // navigation retry. Reloading discards the in-flight bumper/programme
+        // capture, so leave this item armed until it succeeds or is cancelled.
+        job.captureStatus = 'Waiting for the HBO Max sparkled command';
+        renderQueueWithoutBlockingLaunch();
+        pollMaxReadyCapture(job, navigationId, activeCapture.tabId);
+        return;
+    }
+    if (job.provider !== 'crunchyroll') {
+        job.captureAttempts = Number(job.captureAttempts || 0) + 1;
+        job.status = 'waiting';
+        job.captureStatus = `Retrying this episode automatically (attempt ${job.captureAttempts + 1})`;
+        renderQueue();
+        await releaseActiveCapture({ next: false });
+        setTimeout(() => advanceCaptureLane(), 1000);
+        return;
+    }
+    const tabId = activeCapture.tabId;
+    clearCaptureTimers();
+    await chrome.runtime.sendMessage({
+        type: 'MULTI_MODE_END_CAPTURE',
+        tabId,
+        navigationId,
+    }).catch(() => {});
     job.captureAttempts = Number(job.captureAttempts || 0) + 1;
-    job.status = 'waiting';
-    job.captureStatus = `Retrying this episode automatically (attempt ${job.captureAttempts + 1})`;
+    const nextNavigationId = `${job.id}:${crypto.randomUUID()}`;
+    activeCapture = { jobId: job.id, navigationId: nextNavigationId, tabId };
+    job.captureStatus = job.provider === 'max'
+        ? `Reloading the same HBO Max episode (attempt ${job.captureAttempts + 1})`
+        : `Reloading the same Crunchyroll episode (attempt ${job.captureAttempts + 1})`;
     renderQueue();
-    await releaseActiveCapture({ next: false });
-    setTimeout(() => advanceCaptureLane(), 1000);
+    const registered = await chrome.runtime.sendMessage({
+        type: 'MULTI_MODE_BEGIN_CAPTURE',
+        tabId,
+        jobId: job.id,
+        navigationId: nextNavigationId,
+        pageUrl: job.playbackUrl,
+        provider: job.provider,
+        metadataDetailUrl: job.detailUrl,
+        maxEpisodeIdentity: job.provider === 'max' ? {
+            seriesTitle: job.seriesTitle,
+            seasonNumber: job.seasonNumber,
+            episodeNumber: job.episodeNumber,
+            episodeTitle: job.title,
+        } : null,
+        amazonEpisodeIdentity: job.amazonEpisodeIdentity,
+    });
+    if (!registered?.ok) {
+        job.status = 'failed';
+        job.captureStatus = 'Failed to renew capture ownership';
+        renderQueue();
+        await releaseActiveCapture();
+        return;
+    }
+    await chrome.tabs.update(tabId, { active: true });
+    await chrome.tabs.reload(tabId, { bypassCache: true });
+    job.captureStatus = job.provider === 'max'
+        ? 'Waiting for HBO Max player startup and opening bumper'
+        : 'Waiting for playback and a fresh manifest';
+    renderQueue();
+    requestAutomaticPlayback(job, nextNavigationId, tabId);
+    captureTimeout = setTimeout(
+        () => retryActiveCapture(job, nextNavigationId),
+        ['crunchyroll', 'max'].includes(job.provider) ? PROTECTED_CAPTURE_RETRY_MS : CAPTURE_TIMEOUT_MS,
+    );
+}
+
+async function claimReadyCapture(job, navigationId, tabId) {
+    const response = await chrome.runtime.sendMessage({
+        type: 'MULTI_MODE_GET_CAPTURE_READY',
+        tabId,
+        jobId: job.id,
+        navigationId,
+    });
+    if (!response?.ready) return false;
+    await handleCaptureReady({ type: 'MULTI_MODE_CAPTURE_READY', ...response.ready });
+    return true;
+}
+
+function isMaxManifestUrl(value) {
+    try {
+        return /(^|\.)h264\.io$/i.test(new URL(value).hostname);
+    } catch {
+        return false;
+    }
+}
+
+async function dispatchVisibleMaxSparkle(job, navigationId, tabId, log) {
+    if (!isMaxQueueJob(job)
+        || activeCapture?.navigationId !== navigationId
+        || activeCapture?.tabId !== tabId
+        || job.status !== 'capturing') {
+        return false;
+    }
+    const startedAtMs = Number(activeCapture.startedAtMs || 0);
+    if (!['WIDEVINE', 'CLEARKEY'].includes(log?.type)
+        || Number(log.capturedAtMs || Number(log.timestamp || 0) * 1000) < startedAtMs
+        || !Array.isArray(log.keys)
+        || !log.keys.some((key) => key?.kid && key?.k)
+        || !Array.isArray(log.manifests)
+        || !log.manifests.some((manifest) => isMaxManifestUrl(manifest?.url))) {
+        return false;
+    }
+    const manifest = log.manifests.find((candidate) => isMaxManifestUrl(candidate?.url));
+    job.captureStatus = 'Sparkled command found; dispatching to MediaFab Companion';
+    renderQueueWithoutBlockingLaunch();
+    await handleCaptureReady({
+        type: 'MULTI_MODE_CAPTURE_READY',
+        jobId: job.id,
+        navigationId,
+        capture: {
+            captureId: log.captureId || '',
+            capturedAtMs: Date.now(),
+            pageUrl: job.playbackUrl,
+            manifest,
+            keys: log.keys,
+            pssh: log.pssh_data || null,
+            subtitles: log.subtitles || [],
+        },
+    });
+    return job.status !== 'capturing';
+}
+
+async function claimVisibleMaxSparkle(job, navigationId, tabId) {
+    const logs = await chrome.runtime.sendMessage({ type: 'GET_LOGS' });
+    const startedAtMs = Number(activeCapture?.startedAtMs || 0);
+    const candidates = (Array.isArray(logs) ? logs : [])
+        .filter((candidate) =>
+            Number(candidate?.capturedAtMs || Number(candidate?.timestamp || 0) * 1000) >= startedAtMs
+        )
+        .sort((left, right) =>
+            Number(left.capturedAtMs || Number(left.timestamp || 0) * 1000)
+            - Number(right.capturedAtMs || Number(right.timestamp || 0) * 1000)
+        );
+    for (const log of candidates) {
+        if (await dispatchVisibleMaxSparkle(job, navigationId, tabId, log)) return true;
+    }
+    return false;
+}
+
+function pollMaxReadyCapture(job, navigationId, tabId, delayMs = 0) {
+    if (captureReadyPollTimeout
+        || !isMaxQueueJob(job)
+        || activeCapture?.navigationId !== navigationId
+        || job.status !== 'capturing') {
+        return;
+    }
+    captureReadyPollTimeout = setTimeout(async () => {
+        captureReadyPollTimeout = null;
+        if (activeCapture?.navigationId !== navigationId || job.status !== 'capturing') {
+            return;
+        }
+        try {
+            if (await claimVisibleMaxSparkle(job, navigationId, tabId)) {
+                return;
+            }
+            if (await claimReadyCapture(job, navigationId, tabId)) {
+                return;
+            }
+        } catch {
+            // The capture can become ready on the next poll while the player
+            // and extension background finish reconciling the protected log.
+        }
+        pollMaxReadyCapture(job, navigationId, tabId, 500);
+    }, delayMs);
 }
 
 function requestAutomaticPlayback(job, navigationId, tabId) {
-    activateProviderPlayback(job.provider, tabId).then((response) => {
+    if (isMaxQueueJob(job)) {
+        // Queue navigation does not always inherit the autoplay state of a
+        // user-opened Max episode. Start only the video element belonging to
+        // the exact routed episode; never click a generic Play control or
+        // reload the page. Capture polling runs alongside startup so the first
+        // complete sparkled command can launch immediately.
+        pollMaxReadyCapture(job, navigationId, tabId);
+        job.captureStatus = 'Starting the exact HBO Max episode player';
+        renderQueueWithoutBlockingLaunch();
+        activateProviderPlayback('max', tabId, { playbackUrl: job.playbackUrl }).then((response) => {
+            if (activeCapture?.navigationId !== navigationId || job.status !== 'capturing') {
+                return;
+            }
+            job.captureStatus = response?.activated
+                ? 'Waiting through the HBO Max opening bumper'
+                : 'Waiting for the HBO Max episode player to become ready';
+            renderQueueWithoutBlockingLaunch();
+            if (!response?.activated) {
+                setTimeout(() => requestAutomaticPlayback(job, navigationId, tabId), 1000);
+            }
+        }).catch(() => {
+            if (activeCapture?.navigationId !== navigationId || job.status !== 'capturing') {
+                return;
+            }
+            job.captureStatus = 'Waiting for the HBO Max episode player to become ready';
+            renderQueueWithoutBlockingLaunch();
+            setTimeout(() => requestAutomaticPlayback(job, navigationId, tabId), 1000);
+        });
+        return;
+    }
+    const readyCheck = claimReadyCapture(job, navigationId, tabId);
+    readyCheck.then((claimed) => {
+        if (claimed || activeCapture?.navigationId !== navigationId || job.status !== 'capturing') {
+            return null;
+        }
+        return activateProviderPlayback(job.provider, tabId, { playbackUrl: job.playbackUrl });
+    }).then((response) => {
         if (activeCapture?.navigationId !== navigationId || job.status !== 'capturing') {
             return;
         }
         if (response?.activated) {
-            job.captureStatus = 'Playback requested; waiting for a fresh manifest';
+            job.captureStatus = job.provider === 'max'
+                ? 'Waiting through the HBO Max opening bumper'
+                : 'Playback requested; waiting for a fresh manifest';
             renderQueue();
             return;
         }
-        job.captureStatus = 'Retrying this episode automatically';
+        job.captureStatus = job.provider === 'max'
+            ? 'Waiting for HBO Max player startup'
+            : 'Waiting for playback to become ready';
         renderQueue();
         setTimeout(() => requestAutomaticPlayback(job, navigationId, tabId), 2000);
     }).catch(() => {
         if (activeCapture?.navigationId !== navigationId || job.status !== 'capturing') {
             return;
         }
-        job.captureStatus = 'Retrying this episode automatically';
+        job.captureStatus = job.provider === 'max'
+            ? 'Waiting for HBO Max player startup'
+            : 'Waiting for playback to become ready';
         renderQueue();
         setTimeout(() => requestAutomaticPlayback(job, navigationId, tabId), 2000);
     });
@@ -500,41 +732,56 @@ async function advanceCaptureLane() {
     try {
         const worker = await resolveWorkerTab();
         const navigationId = `${job.id}:${crypto.randomUUID()}`;
-        activeCapture = { jobId: job.id, navigationId, tabId: worker.id };
+        activeCapture = { jobId: job.id, navigationId, tabId: worker.id, startedAtMs: Date.now() };
         job.status = 'capturing';
-        job.captureStatus = 'Opening in the active capture tab';
+        job.captureStatus = job.provider === 'max'
+            ? 'Opening the exact HBO Max episode player'
+            : 'Opening in the active capture tab';
         renderQueue();
 
+        const initialPageUrl = job.playbackUrl;
         const registered = await chrome.runtime.sendMessage({
             type: 'MULTI_MODE_BEGIN_CAPTURE',
             tabId: worker.id,
             jobId: job.id,
             navigationId,
-            pageUrl: job.playbackUrl,
+            pageUrl: initialPageUrl,
+            provider: job.provider,
+            metadataDetailUrl: job.detailUrl,
+            maxEpisodeIdentity: job.provider === 'max' ? {
+                seriesTitle: job.seriesTitle,
+                seasonNumber: job.seasonNumber,
+                episodeNumber: job.episodeNumber,
+                episodeTitle: job.title,
+            } : null,
             amazonEpisodeIdentity: job.amazonEpisodeIdentity,
         });
         if (!registered?.ok) {
             throw new Error('The extension background did not accept capture ownership.');
         }
-        await chrome.tabs.update(worker.id, { url: job.playbackUrl, active: true });
-        job.captureStatus = 'Waiting for playback and a fresh manifest';
+        await chrome.tabs.update(worker.id, { url: initialPageUrl, active: true });
+        job.captureStatus = job.provider === 'max'
+            ? 'Waiting for HBO Max player startup and opening bumper'
+            : 'Waiting for playback and a fresh manifest';
         renderQueue();
 
         requestAutomaticPlayback(job, navigationId, worker.id);
 
-        captureTimeout = setTimeout(async () => {
-            if (activeCapture?.navigationId !== navigationId) {
-                return;
-            }
-            if (job.provider === 'amazon-prime') {
-                await retryActiveCapture(job, navigationId);
-            } else {
-                job.status = 'failed';
-                job.captureStatus = 'Timed out waiting for playback';
-                renderQueue();
-                await releaseActiveCapture();
-            }
-        }, CAPTURE_TIMEOUT_MS);
+        if (!isMaxQueueJob(job)) {
+            captureTimeout = setTimeout(async () => {
+                if (activeCapture?.navigationId !== navigationId) {
+                    return;
+                }
+                if (job.provider === 'amazon-prime' || job.provider === 'crunchyroll') {
+                    await retryActiveCapture(job, navigationId);
+                } else {
+                    job.status = 'failed';
+                    job.captureStatus = 'Timed out waiting for playback';
+                    renderQueue();
+                    await releaseActiveCapture();
+                }
+            }, job.provider === 'crunchyroll' ? PROTECTED_CAPTURE_RETRY_MS : CAPTURE_TIMEOUT_MS);
+        }
     } catch (error) {
         job.status = 'failed';
         job.captureStatus = `Failed: ${error.message}`;
@@ -762,6 +1009,25 @@ function renderQueue() {
     }
 }
 
+function renderQueueWithoutBlockingLaunch() {
+    try {
+        renderQueue();
+    } catch (error) {
+        // Queue rendering is feedback, not a prerequisite for dispatching a
+        // completed capture to the Companion.
+        console.error('[MediaFab Queue] Could not refresh queue display:', error);
+    }
+}
+
+function isMaxQueueJob(job) {
+    if (job?.provider === 'max') return true;
+    try {
+        return new URL(job?.playbackUrl || '').hostname.toLowerCase() === 'play.hbomax.com';
+    } catch {
+        return false;
+    }
+}
+
 async function loadLink() {
     let parsed;
     try {
@@ -780,7 +1046,7 @@ async function loadLink() {
         catalog = await discoverProviderCatalog(parsed.href);
         if (catalog) {
             catalog.discovery = 'provider-adapter';
-            if (catalog.provider === 'paramountplus') {
+            if (['paramountplus', 'netflix'].includes(catalog.provider)) {
                 const mme = await SettingsManager.getMMEConfig();
                 settings.metadata = { ...mme, getter: 'mme' };
                 await SettingsManager.saveSelectedMetadataGetter('mme');
@@ -837,8 +1103,8 @@ async function startSelected() {
         );
         return;
     }
-    if (catalog?.provider === 'paramountplus' && settings.metadata.enabled && settings.metadata.getter !== 'mme') {
-        setStatus(elements['load-status'], 'Paramount+ metadata handoff requires Media Metadata and Extras Getter.', 'warning');
+    if (['paramountplus', 'netflix'].includes(catalog?.provider) && settings.metadata.enabled && settings.metadata.getter !== 'mme') {
+        setStatus(elements['load-status'], `${catalog.provider === 'netflix' ? 'Netflix' : 'Paramount+'} metadata handoff requires Media Metadata and Extras Getter.`, 'warning');
         return;
     }
     const companionError = companionConfigurationError();
@@ -921,17 +1187,46 @@ function updateJobFromEvent(message) {
 
 async function handleCaptureReady(message) {
     const job = queueJobs.find((candidate) => candidate.id === message.jobId);
-    if (!job || !activeCapture || activeCapture.jobId !== message.jobId
-        || activeCapture.navigationId !== message.navigationId
-        || job.status === 'downloading' || job.status === 'completed') {
+    const matchingActiveCapture = job && activeCapture
+        && activeCapture.jobId === message.jobId
+        && activeCapture.navigationId === message.navigationId;
+    const firstMaxSparkledCommand = matchingActiveCapture && isMaxQueueJob(job);
+    if (!matchingActiveCapture
+        || !message.capture?.manifest?.url
+        || (job.status !== 'capturing' && !firstMaxSparkledCommand)
+        || activeCapture.launchStarted) {
         return;
     }
+    let maxSparkleClaimIdentity = '';
+    if (firstMaxSparkledCommand) {
+        maxSparkleClaimIdentity = `${message.capture.pssh || ''}\n${message.capture.manifest.url}`;
+        const claim = await chrome.runtime.sendMessage({
+            type: 'MULTI_MODE_CLAIM_MAX_SPARKLE',
+            identity: maxSparkleClaimIdentity,
+            navigationId: message.navigationId,
+        });
+        if (!claim?.claimed
+            || !activeCapture
+            || activeCapture.jobId !== message.jobId
+            || activeCapture.navigationId !== message.navigationId
+            || activeCapture.launchStarted) {
+            return;
+        }
+    }
+    // The first complete sparkled Max capture owns this navigation. Lock it
+    // before any await so a stage event, ready event, and background poll can
+    // never race each other or leave the command displayed but undispatched.
+    activeCapture.launchStarted = true;
     if (captureTimeout) {
         clearTimeout(captureTimeout);
         captureTimeout = null;
     }
-    job.captureStatus = 'Dispatching';
-    renderQueue();
+    // Lock this capture before building or sending the command. Max may expose
+    // readiness through both its stage notification and the background poll;
+    // only the first path may launch the Companion job.
+    job.status = 'launching';
+    job.captureStatus = 'Dispatching sparkled command to MediaFab Companion';
+    renderQueueWithoutBlockingLaunch();
     try {
         const command = buildQueueMediaCommand(job, message.capture, {
             executableName: await SettingsManager.getExecutableName(),
@@ -949,6 +1244,13 @@ async function handleCaptureReady(message) {
         job.metadataStatus = job.metadata.enabled ? 'Included in command' : 'Off';
         await releaseActiveCapture();
     } catch (error) {
+        if (maxSparkleClaimIdentity) {
+            await chrome.runtime.sendMessage({
+                type: 'MULTI_MODE_RELEASE_MAX_SPARKLE',
+                identity: maxSparkleClaimIdentity,
+                navigationId: message.navigationId,
+            }).catch(() => {});
+        }
         job.status = 'failed';
         job.captureStatus = `Failed: ${error.message}`;
         if (error.pauseQueue) {
@@ -960,7 +1262,66 @@ async function handleCaptureReady(message) {
             await releaseActiveCapture();
         }
     }
-    renderQueue();
+    renderQueueWithoutBlockingLaunch();
+}
+
+function handleCaptureStage(message) {
+    const job = queueJobs.find((candidate) => candidate.id === message.jobId);
+    if (!job || !activeCapture
+        || activeCapture.jobId !== message.jobId
+        || activeCapture.navigationId !== message.navigationId
+        || job.status !== 'capturing') return;
+    if (isMaxQueueJob(job)
+        && message.stage === 'command-ready'
+        && message.readyCapture?.capture) {
+        // This stage has already been matched to the active job and navigation
+        // above. Use those authoritative outer identifiers and launch before
+        // any optional rendering can interrupt the dispatch path.
+        clearCaptureTimers();
+        void handleCaptureReady({
+            type: 'MULTI_MODE_CAPTURE_READY',
+            jobId: message.jobId,
+            navigationId: message.navigationId,
+            capture: message.readyCapture.capture,
+        });
+        return;
+    }
+    const statusByStage = {
+        'eme-message': 'Protected activity detected',
+        'challenge-replaced': 'Protected request prepared',
+        'license-observed': 'Protected license received',
+        'keys-extracted': 'Protected keys received',
+        'manifest-observed': 'Media manifest detected',
+        'matching-programme-manifest': 'Matching programme manifest found',
+        'command-ready': 'Command ready',
+    };
+    if (statusByStage[message.stage]) {
+        job.captureStatus = statusByStage[message.stage];
+        renderQueue();
+    }
+    if (isMaxQueueJob(job) && message.stage === 'command-ready') {
+        // A completed Max command must never be invalidated by a queued reload.
+        clearCaptureTimers();
+        // Max's protected player may leave the activation request pending even
+        // after the shared capture pipeline has assembled a runnable command.
+        // Claim it immediately; restart only the non-navigating ready poll if
+        // the complete payload is still entering capture state.
+        const tabId = activeCapture.tabId;
+        claimReadyCapture(job, message.navigationId, tabId).then((claimed) => {
+            if (!claimed
+                && activeCapture?.navigationId === message.navigationId
+                && job.status === 'capturing') {
+                pollMaxReadyCapture(job, message.navigationId, tabId, 100);
+            }
+        }).catch(() => {
+            if (activeCapture?.navigationId !== message.navigationId || job.status !== 'capturing') {
+                return;
+            }
+            job.captureStatus = 'Command ready; waiting for the complete sparkled capture';
+            renderQueue();
+            pollMaxReadyCapture(job, message.navigationId, tabId, 100);
+        });
+    }
 }
 
 function bindEvents() {
@@ -987,8 +1348,9 @@ function bindEvents() {
     });
 
     const mediaSettingIds = [
-        'destination', 'container', 'video-mode', 'audio-mode',
-        'subtitle-mode', 'use-shaka-packager', 'external-subtitles', 'keep-downloader-log', 'additional-arguments',
+        'destination', 'container', 'video-mode', 'audio-mode', 'preferred-audio-language',
+        'subtitle-mode', 'preferred-subtitle-language', 'only-preferred-subtitle-language',
+        'use-shaka-packager', 'external-subtitles', 'keep-downloader-log', 'additional-arguments',
     ];
     for (const id of mediaSettingIds) {
         elements[id].addEventListener('input', async () => {
@@ -1122,12 +1484,24 @@ function bindEvents() {
     chrome.runtime.onMessage.addListener((message) => {
         if (message.type === 'MULTI_MODE_CAPTURE_READY') {
             handleCaptureReady(message);
+        } else if (message.type === 'MULTI_MODE_CAPTURE_STAGE') {
+            handleCaptureStage(message);
         }
     });
 
     chrome.storage.onChanged.addListener((changes, areaName) => {
         if (areaName === 'sync' && changes.dark_mode) {
             SettingsManager.setDarkMode(changes.dark_mode.newValue === true);
+        }
+        if (areaName === 'local' && activeCapture) {
+            const job = queueJobs.find((candidate) => candidate.id === activeCapture.jobId);
+            if (!job || !isMaxQueueJob(job) || job.status !== 'capturing') return;
+            const { navigationId, tabId } = activeCapture;
+            for (const change of Object.values(changes)) {
+                const log = change?.newValue;
+                if (!['WIDEVINE', 'CLEARKEY'].includes(log?.type)) continue;
+                void dispatchVisibleMaxSparkle(job, navigationId, tabId, log);
+            }
         }
     });
 }
@@ -1140,6 +1514,11 @@ async function initialize() {
     settings = await loadSettings();
     mountParamountPlusSettings(elements['paramountplus-settings-fields'], settings.paramountplus, async (next) => {
         settings.paramountplus = normalizeParamountPlusSettings(next);
+        updateSettingsPresentation();
+        await saveSettings();
+    });
+    mountNetflixSettings(elements['netflix-settings-fields'], settings.netflix, async (next) => {
+        settings.netflix = normalizeNetflixSettings(next);
         updateSettingsPresentation();
         await saveSettings();
     });

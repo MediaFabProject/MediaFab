@@ -87,12 +87,15 @@
             <div class="option-grid">
                 <div><label for="container">Container</label><select id="container"><option value="mkv">MKV</option><option value="mp4">MP4</option></select></div>
                 <div><label for="video-mode">Video quality</label><select id="video-mode"><option value="best">Best available</option><option value="2160">Best 2160p / 3840-wide</option><option value="1080">Best 1080p / 1920-wide</option><option value="720">Best 720p / 1280-wide</option></select></div>
-                <div><label for="audio-mode">Audio</label><select id="audio-mode"><option value="best">Best track</option><option value="all">All tracks</option><option value="none">None</option></select></div>
-                <div><label for="subtitle-mode">Subtitles</label><select id="subtitle-mode"><option value="all">Full subtitles — all languages (deduplicated)</option><option value="english">English full subtitles only</option><option value="best">Best available full track</option><option value="none">None</option></select></div>
+                <div><label for="audio-mode">Audio</label><select id="audio-mode"><option value="best">Best preferred-language track</option><option value="all">All tracks</option><option value="none">None</option></select></div>
+                <div><label for="preferred-audio-language">Preferred audio language</label><select id="preferred-audio-language"><option value="en">English</option><option value="es">Spanish</option><option value="fr">French</option><option value="de">German</option><option value="it">Italian</option><option value="ja">Japanese</option><option value="pt">Portuguese</option><option value="nl">Dutch</option><option value="ko">Korean</option><option value="zh">Chinese</option></select></div>
+                <div><label for="subtitle-mode">Subtitle tracks</label><select id="subtitle-mode"><option value="all">All available full tracks</option><option value="best">Best available full track</option><option value="none">None</option></select></div>
+                <div><label for="preferred-subtitle-language">Preferred subtitle language</label><select id="preferred-subtitle-language"><option value="en">English</option><option value="es">Spanish</option><option value="fr">French</option><option value="de">German</option><option value="it">Italian</option><option value="ja">Japanese</option><option value="pt">Portuguese</option><option value="nl">Dutch</option><option value="ko">Korean</option><option value="zh">Chinese</option></select></div>
             </div>
             <div class="check-grid">
                 <label class="check-control"><input id="use-shaka-packager" type="checkbox"> Use Shaka Packager</label>
                 <label class="check-control"><input id="external-subtitles" type="checkbox"> Captured full subtitle sidecar</label>
+                <label class="check-control"><input id="only-preferred-subtitle-language" type="checkbox"> Only download the preferred subtitle language when available</label>
                 <label class="check-control"><input id="keep-downloader-log" type="checkbox"> Keep downloader log</label>
             </div>
             <label for="additional-arguments">Additional arguments</label>
@@ -101,11 +104,19 @@
             <output id="argument-preview" class="code-preview"></output>
         </section>
 
+        <section class="card media-options-card" id="netflix-options-card" hidden>
+            <div class="section-heading"><div><p class="eyebrow">External Backend</p><h2>Netflix Download Options</h2></div></div>
+            <p class="section-description">These settings use your locally configured Unshackle Netflix backend. Account, proxy, CDM, and remote-service details remain only in MediaFab Companion.</p>
+            <div id="netflix-settings-fields"></div>
+            <label for="netflix-argument-preview">Backend options</label>
+            <output id="netflix-argument-preview" class="code-preview"></output>
+        </section>
+
         <section class="card media-options-card" id="paramountplus-options-card" hidden>
             <div class="section-heading"><div><p class="eyebrow">External Backend</p><h2>Paramount+ Download Options</h2></div></div>
             <p class="section-description">These settings replace the N_m3u8DL-RE options for Paramount+. Private account, proxy, CDM, and remote-service setup stays only in your local Companion configuration.</p>
             <div id="paramountplus-settings-fields"></div>
-            <label for="paramountplus-argument-preview">Exact public media options</label>
+            <label for="paramountplus-argument-preview">Backend options</label>
             <output id="paramountplus-argument-preview" class="code-preview"></output>
         </section>
 

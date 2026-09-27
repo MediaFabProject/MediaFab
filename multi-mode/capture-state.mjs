@@ -28,17 +28,6 @@ export function hasUsableContentKeys(keys = []) {
     return keys.some((key) => key?.kid && key?.k);
 }
 
-export function isCrunchyrollProtectedManifest(url) {
-    try {
-        const parsed = new URL(url);
-        return /(^|\.)crunchyroll\.com$/i.test(parsed.hostname)
-            && parsed.pathname.startsWith('/playback/')
-            && parsed.pathname.split('/').includes('cenc');
-    } catch {
-        return false;
-    }
-}
-
 export function prepareManifestForDispatch(manifest, pageUrl, latestHeaders = {}) {
     if (!manifest) {
         return null;
@@ -91,7 +80,7 @@ export class MultiModeCaptureOwnership {
         this.byTabId = new Map();
     }
 
-    register({ tabId, jobId, navigationId, pageUrl, amazonEpisodeIdentity = null }) {
+    register({ tabId, jobId, navigationId, pageUrl, provider = '', amazonEpisodeIdentity = null }) {
         if (!Number.isInteger(tabId) || tabId < 0) {
             throw new TypeError('A Queue Mode capture needs a browser tab ID.');
         }
@@ -103,6 +92,8 @@ export class MultiModeCaptureOwnership {
             jobId: String(jobId),
             navigationId: String(navigationId),
             pageUrl: String(pageUrl || ''),
+            provider: String(provider || ''),
+            captureId: '',
             registeredAtMs: this.now(),
             armed: false,
             protected: false,
@@ -124,12 +115,14 @@ export class MultiModeCaptureOwnership {
             return null;
         }
         state.pageUrl = String(pageUrl || state.pageUrl || '');
+        state.armedAtMs = this.now();
         state.armed = true;
         state.protected = false;
         state.readySent = false;
         state.manifests.clear();
         state.subtitles.clear();
         state.amazonEpisodeIdentity = null;
+        state.captureId = '';
         delete state.protectedResult;
         return state;
     }
@@ -159,17 +152,44 @@ export class MultiModeCaptureOwnership {
         return state?.armed ? state : null;
     }
 
+    recordCaptureIdentity(tabId, captureId) {
+        const state = this.get(tabId);
+        if (!state?.armed || !captureId) return null;
+        if (state.captureId && state.captureId !== String(captureId)) {
+            if (state.provider !== 'max') {
+                state.manifests.clear();
+                state.subtitles.clear();
+                state.protected = false;
+                delete state.protectedResult;
+                delete state.readyCapture;
+                state.readySent = false;
+            }
+        }
+        state.captureId = String(captureId);
+        return state;
+    }
+
     recordManifest(tabId, manifest) {
         const state = this.get(tabId);
         if (!state?.armed || !manifest?.url) {
             return null;
+        }
+        const capturedAtMs = Number(manifest.capturedAtMs || this.now());
+        if (capturedAtMs < Number(state.armedAtMs || state.registeredAtMs || 0)) {
+            return state;
+        }
+        if (state.provider !== 'max'
+            && state.captureId
+            && manifest.captureId
+            && manifest.captureId !== state.captureId) {
+            return state;
         }
         const existing = state.manifests.get(manifest.url) || {};
         state.manifests.set(manifest.url, {
             ...existing,
             ...manifest,
             headers: mergeCaptureHeaders(existing.headers, manifest.headers),
-            capturedAtMs: this.now(),
+            capturedAtMs: Math.max(Number(existing.capturedAtMs || 0), capturedAtMs),
         });
         return state;
     }
@@ -207,6 +227,12 @@ export class MultiModeCaptureOwnership {
             return null;
         }
         let candidates = [...state.manifests.values()];
+        if (state.captureId && state.provider !== 'max') {
+            const matchingCapture = candidates.filter((manifest) =>
+                !manifest.captureId || manifest.captureId === state.captureId
+            );
+            if (matchingCapture.length > 0) candidates = matchingCapture;
+        }
         if (pssh) {
             const psshAware = candidates.filter((manifest) =>
                 Array.isArray(manifest.psshValues) && manifest.psshValues.length > 0
@@ -225,6 +251,7 @@ export class MultiModeCaptureOwnership {
     createReadyCapture(tabId, { keys = [], pssh = null } = {}) {
         const state = this.get(tabId);
         const manifest = this.bestManifest(tabId, pssh);
+        const requiresProtectedCapture = ['crunchyroll', 'max'].includes(state?.provider);
         let isAmazonPrime = false;
         try {
             isAmazonPrime = /(^|\.)(?:primevideo\.com|amazon\.)/i.test(new URL(state?.pageUrl || '').hostname);
@@ -239,15 +266,17 @@ export class MultiModeCaptureOwnership {
             && observedAmazonIdentity.detailUrl !== expectedAmazonIdentity.detailUrl;
         const resolvedAmazonIdentity = observedAmazonIdentity || expectedAmazonIdentity;
         if (!state || !manifest
+            || (requiresProtectedCapture && (!state.protected || !hasUsableContentKeys(keys)))
             || (state.protected && (!hasUsableContentKeys(keys) || !hasRequiredProtectedHeaders(manifest, state.pageUrl)))
             || (isAmazonPrime && (!resolvedAmazonIdentity || amazonIdentityMismatch))) {
             return null;
         }
         state.readySent = true;
-        return {
+        state.readyCapture = {
             jobId: state.jobId,
             navigationId: state.navigationId,
             capture: {
+                captureId: state.captureId || manifest.captureId || '',
                 capturedAtMs: this.now(),
                 pageUrl: state.pageUrl,
                 manifest,
@@ -259,5 +288,6 @@ export class MultiModeCaptureOwnership {
                     : (manifest.amazonEpisodeIdentity || state.amazonEpisodeIdentity),
             },
         };
+        return state.readyCapture;
     }
 }

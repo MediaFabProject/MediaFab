@@ -1,5 +1,6 @@
 const MAX_HOSTS = new Set(['hbomax.com', 'www.hbomax.com', 'play.hbomax.com']);
 const MAX_ID = /(?:[0-9a-f]{8}-[0-9a-f-]{27}|PROM\d+)/i;
+const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 function cleanText(value) {
     return String(value || '').replace(/\s+/g, ' ').trim();
@@ -66,6 +67,45 @@ function publicUrl(value) {
     return `https://www.hbomax.com${parsed.pathname}`;
 }
 
+function watchId(url) {
+    return url.pathname.match(/^\/video\/watch\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase() || '';
+}
+
+async function resolveWatchCatalogUrl(url) {
+    const episodeId = watchId(url);
+    if (!episodeId) return '';
+    try {
+        const response = await chrome.runtime.sendMessage({
+            type: 'MAX_RESOLVE_CATALOG_URL',
+            episodeId,
+        });
+        if (response?.catalogUrl) return response.catalogUrl;
+    } catch {
+        // A fresh browser session can still resolve from provider page data.
+    }
+    const candidates = [
+        url.href,
+        `https://www.hbomax.com/video/watch/${episodeId}`,
+    ];
+    for (const candidate of candidates) {
+        try {
+            const page = await requestPage(candidate);
+            const identityIndex = page.toLowerCase().indexOf(episodeId);
+            if (identityIndex < 0) continue;
+            const nearby = [...page.matchAll(/(?:https?:\\?\/\\?\/[^"'\s\\]+)?\\?\/(show)\\?\/([0-9a-f-]{36})/gi)]
+                .map((match) => ({
+                    url: `https://www.hbomax.com/show/${match[2].toLowerCase()}`,
+                    distance: Math.abs((match.index || 0) - identityIndex),
+                }))
+                .sort((left, right) => left.distance - right.distance);
+            if (nearby[0]) return nearby[0].url;
+        } catch {
+            // Try the public counterpart before refusing an unresolved watch link.
+        }
+    }
+    return '';
+}
+
 async function completeSeriesRecord(record, sourceUrl) {
     const seasons = Array.isArray(record.seasons) ? record.seasons : [];
     const expected = seasons.reduce((total, season) => total + integer(season?.numberOfEpisodes), 0);
@@ -92,6 +132,14 @@ function episodeRecord(episode, seasonNumber, showUrl) {
     if (!episodeId || !seasonNumber || !episodeNumber) return null;
     const summary = episode?.summary && typeof episode.summary === 'object' ? episode.summary : {};
     const images = episode?.images && typeof episode.images === 'object' ? episode.images : {};
+    let observedEpisodeUrl = `https://www.hbomax.com/video/watch/${episodeId}`;
+    try {
+        observedEpisodeUrl = new URL(cleanText(episode?.episodeUrl) || observedEpisodeUrl, showUrl).href;
+    } catch {
+        // The exact episode UUID still provides the public episode identity.
+    }
+    // Queue Mode must enter the same autoplaying player route as a working
+    // individual capture. Keep the catalogue URL separately for metadata.
     const playbackUrl = `https://play.hbomax.com/video/watch/${episodeId}`;
     return {
         id: `max:${episodeId}`,
@@ -102,6 +150,7 @@ function episodeRecord(episode, seasonNumber, showUrl) {
         description: cleanText(summary.full || summary.short),
         thumbnailUrl: cleanText(images.default || images['cover-artwork-horizontal']),
         playbackUrl,
+        publicEpisodeUrl: observedEpisodeUrl,
         detailUrl: showUrl,
         catalogUrl: showUrl,
         selected: true,
@@ -109,7 +158,17 @@ function episodeRecord(episode, seasonNumber, showUrl) {
 }
 
 export async function discoverHBOMaxCatalog(url) {
-    if (!MAX_HOSTS.has(url.hostname.toLowerCase()) || !/^\/show\/[0-9a-f-]{36}(?:\/|$)/i.test(url.pathname)) {
+    if (!MAX_HOSTS.has(url.hostname.toLowerCase())) {
+        throw new Error('Enter an HBO Max /show/ link so Queue Mode can load the complete episode guide.');
+    }
+    if (watchId(url)) {
+        const catalogUrl = await resolveWatchCatalogUrl(url);
+        if (!catalogUrl) {
+            throw new Error('HBO Max did not expose a provider-confirmed parent show for this episode. Open its show page once, then load this player link again.');
+        }
+        url = new URL(catalogUrl);
+    }
+    if (!/^\/show\/[0-9a-f-]{36}(?:\/|$)/i.test(url.pathname)) {
         throw new Error('Enter an HBO Max /show/ link so Queue Mode can load the complete episode guide.');
     }
     const showUrl = publicUrl(url).replace(/\/+$/, '');
@@ -156,10 +215,65 @@ export async function discoverHBOMaxCatalog(url) {
 export const hboMaxAdapter = {
     id: 'max',
     matches(url) {
-        return MAX_HOSTS.has(url.hostname.toLowerCase()) && /^\/show\/[0-9a-f-]{36}(?:\/|$)/i.test(url.pathname);
+        return MAX_HOSTS.has(url.hostname.toLowerCase())
+            && /^(?:\/show|\/video\/watch)\/[0-9a-f-]{36}(?:\/|$)/i.test(url.pathname);
     },
     discover: discoverHBOMaxCatalog,
-    async activate(tabId) {
-        return chrome.tabs.sendMessage(tabId, { type: 'MULTI_MODE_ACTIVATE_PLAYBACK', provider: 'max' });
+    async activate(tabId, context = {}) {
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+            try {
+                const response = await chrome.tabs.sendMessage(tabId, {
+                    type: 'MULTI_MODE_ACTIVATE_PLAYBACK',
+                    provider: 'max',
+                    playbackUrl: context.playbackUrl || '',
+                });
+                if (response?.activated || response?.requiresUser) {
+                    return response;
+                }
+            } catch {
+                // The worker tab can finish loading before its content script is ready.
+            }
+            try {
+                const results = await chrome.scripting.executeScript({
+                    target: { tabId, allFrames: true },
+                    func: async (playbackUrl) => {
+                        let expectedId = '';
+                        try {
+                            expectedId = new URL(playbackUrl).pathname
+                                .match(/\/video\/watch\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase() || '';
+                        } catch { return { activated: false }; }
+                        const contextMatches = [location.href, document.referrer].some((value) => {
+                            try {
+                                return new URL(value).pathname.toLowerCase().includes(`/video/watch/${expectedId}`);
+                            } catch { return false; }
+                        });
+                        if (!expectedId || !contextMatches) return { activated: false };
+                        const roots = [document];
+                        let video = null;
+                        for (let index = 0; index < roots.length && !video; index += 1) {
+                            video = roots[index].querySelector?.('video') || null;
+                            roots[index].querySelectorAll?.('*').forEach((element) => {
+                                if (element.shadowRoot) roots.push(element.shadowRoot);
+                            });
+                        }
+                        if (!video) return { activated: false };
+                        if (!video.paused) return { activated: true, action: 'exact-player-playing-frame' };
+                        try {
+                            await video.play();
+                            return { activated: true, action: 'exact-player-video-play-frame' };
+                        } catch {
+                            return { activated: false };
+                        }
+                    },
+                    args: [context.playbackUrl || ''],
+                });
+                const activated = results.find((entry) => entry?.result?.activated)?.result;
+                if (activated) return activated;
+            } catch {
+                // Keep polling while Max creates or replaces its player frame.
+            }
+            await delay(500);
+        }
+        return { activated: false, requiresUser: true };
     },
 };

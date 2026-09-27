@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { inspectMaxDashManifest, selectMaxManifestForKeys } from '../multi-mode/max-dash.mjs';
-import { createMaxTrackArguments } from '../panel/command-builder.mjs';
+import { buildNormalMediaCommand, createMaxTrackArguments } from '../panel/command-builder.mjs';
 
 const fixture = `
 <MPD xmlns:cenc="urn:mpeg:cenc:2013">
@@ -76,6 +76,26 @@ test('Max command selection requires keyed programme video and excludes descript
         '-sv best -sa best',
     );
     assert.match(missingVideo.error, /no key for any programme video tier/i);
+});
+
+test('Max uses MP4Decrypt because Shaka rejects valid Max audio with repeated MP4 metadata', () => {
+    const inspected = inspectMaxDashManifest(fixture);
+    const command = buildNormalMediaCommand({
+        metadata: {
+            pageUrl: 'https://play.hbomax.com/video/watch/8e38bcf0-5f39-44db-b891-372c9d99fb51',
+            url: 'https://gcp.prd.media.h264.io/gcs/asset/dash.mpd',
+            type: 'DASH',
+            headers: {},
+            subtitles: [],
+            ...inspected,
+        },
+        keyString: '--key 010059aeffe3f14953c50edbe560719f:audio --key 010121e8ae9c8a85967d26fa72a06758:video',
+        useShakaPackager: true,
+        additionalArguments: '-M format=mkv -sv best -sa best -ds all',
+        metadataGetterConfig: { enabled: false },
+    });
+    assert.match(command, /--decryption-engine MP4DECRYPT/);
+    assert.doesNotMatch(command, /--use-shaka-packager/);
 });
 
 test('Max pairs by captured video key and keeps only the newest signed manifest', () => {

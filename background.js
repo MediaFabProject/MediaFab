@@ -10,7 +10,6 @@ import { WidevineDevice } from "./lib/device.js";
 import { RemoteCdm } from "./lib/remote_cdm.js";
 import {
     MultiModeCaptureOwnership,
-    isCrunchyrollProtectedManifest,
     mergeCaptureHeaders,
     prepareManifestForDispatch,
 } from "./multi-mode/capture-state.mjs";
@@ -79,19 +78,127 @@ const subtitleCaptureWindowMs = 60 * 1000;
 // before presenting the single public-media entry.
 const publicManifestCaptureDelayMs = 3000;
 let protectedPages = new Map();
+let protectedTabs = new Map();
+let providerCaptures = new Map();
+let activeProviderCaptureByTab = new Map();
 let queuedPublicManifests = new Map();
+let queuedPublicManifestTabs = new Map();
 let capturedPublicManifests = new Set();
 let jwMasterRecoveries = new Map();
 let amazonEpisodeIdentities = new Map();
 let maxDashInspections = new Map();
 let maxMetadataLinks = new Map();
+let maxEpisodeMetadataLinks = new Map();
+let maxEpisodeIdentities = new Map();
 let disneyMetadataLinks = new Map();
+let maxQueueSparkleLaunchClaims = new Map();
 const multiModeCaptures = new MultiModeCaptureOwnership();
 const multiModePublicTimers = new Map();
 const multiModeProtectedTimers = new Map();
 const multiModeProtectedSettleMs = 1250;
+const crunchyrollProtectedSettleMs = 2500;
 const amazonPrimeProtectedSettleMs = 10 * 1000;
 const mediaFabExtensionOrigin = new URL(chrome.runtime.getURL('/')).origin;
+
+function rememberProviderCapture(tabId, frameId, message, tabUrl) {
+    const captureId = String(message?.captureId || '');
+    const provider = String(message?.provider || '');
+    if (tabId < 0 || !captureId || !['crunchyroll', 'max'].includes(provider)) return null;
+    const previous = providerCaptures.get(captureId);
+    const capture = previous?.tabId === tabId
+        ? previous
+        : {
+            captureId,
+            provider,
+            tabId,
+            frameId: Number.isInteger(frameId) ? frameId : -1,
+            pageUrl: String(tabUrl || ''),
+            createdAtMs: Date.now(),
+            stages: [],
+        };
+    capture.pageUrl = String(tabUrl || capture.pageUrl || '');
+    capture.observedAtMs = Date.now();
+    providerCaptures.set(captureId, capture);
+    const stage = message?.type === 'CAPTURE_STAGE' ? String(message.body || '') : '';
+    if (message?.type !== 'CAPTURE_STAGE' || stage !== 'script-ready') {
+        activeProviderCaptureByTab.set(tabId, captureId);
+        multiModeCaptures.recordCaptureIdentity(tabId, captureId);
+    }
+    return capture;
+}
+
+function providerCaptureIdForTab(tabId) {
+    return activeProviderCaptureByTab.get(tabId) || '';
+}
+
+function recordProviderCaptureStage(tabId, stage, captureOverride = null, readyCapture = null) {
+    const capture = captureOverride || providerCaptures.get(providerCaptureIdForTab(tabId));
+    if (!capture || !stage) return;
+    if (!capture.stages.includes(stage)) capture.stages.push(stage);
+    capture.lastStage = stage;
+    capture.observedAtMs = Date.now();
+    console.debug('[MediaFab capture]', capture.provider, stage, capture.captureId);
+    const queueState = multiModeCaptures.get(tabId);
+    if (queueState?.armed) {
+        sendMultiModeEvent({
+            type: 'MULTI_MODE_CAPTURE_STAGE',
+            jobId: queueState.jobId,
+            navigationId: queueState.navigationId,
+            stage,
+            captureId: capture.captureId,
+            readyCapture,
+        });
+    }
+}
+
+function recordProtectedCommandStages(tabId, log) {
+    if (!Array.isArray(log?.manifests) || log.manifests.length === 0) return;
+    if (isMaxPageUrl(log.url)) recordProviderCaptureStage(tabId, 'matching-programme-manifest');
+}
+
+function isMaxCaptureTab(tabId) {
+    if (multiModeCaptures.get(tabId)?.provider === 'max') return true;
+    return providerCaptures.get(providerCaptureIdForTab(tabId))?.provider === 'max';
+}
+
+function manifestsForTabCapture(tabId, captureId = '') {
+    const cutoff = Date.now() - subtitleCaptureWindowMs;
+    const allowMaxCaptureRotation = isMaxCaptureTab(tabId);
+    const found = [];
+    for (const entries of manifests.values()) {
+        for (const manifest of entries) {
+            if (manifest.tabId !== tabId || Number(manifest.capturedAtMs || 0) < cutoff) continue;
+            if (!allowMaxCaptureRotation
+                && captureId
+                && manifest.captureId
+                && manifest.captureId !== captureId) continue;
+            if (!found.some((candidate) => candidate.url === manifest.url)) found.push(manifest);
+        }
+    }
+    return found;
+}
+
+function markTabProtected(tabId, tabUrl = '') {
+    if (tabId >= 0) {
+        protectedTabs.set(tabId, Date.now());
+        for (const [identity, queuedTabId] of queuedPublicManifestTabs) {
+            if (queuedTabId !== tabId) continue;
+            clearTimeout(queuedPublicManifests.get(identity));
+            queuedPublicManifests.delete(identity);
+            queuedPublicManifestTabs.delete(identity);
+        }
+        const removedPublic = logs.filter((log) => log.type === 'PUBLIC' && log.tabId === tabId);
+        if (removedPublic.length > 0) {
+            logs = logs.filter((log) => !(log.type === 'PUBLIC' && log.tabId === tabId));
+            const storageKeys = removedPublic.flatMap((log) => (log.manifests || []).map((manifest) =>
+                `public:${encodeURIComponent(`${log.url}\n${manifest.url}`)}`
+            ));
+            if (storageKeys.length) AsyncLocalStorage.removeStorage(storageKeys).catch(() => {});
+        }
+    }
+    markPageProtected(tabUrl);
+    markMultiModeProtected(tabId);
+}
 
 function amazonEpisodeIdentityForTab(tabId, tabUrl = '', pssh = '') {
     const matching = (manifests.get(tabUrl) || []).filter((manifest) =>
@@ -109,8 +216,8 @@ function amazonEpisodeIdentityForTab(tabId, tabUrl = '', pssh = '') {
         : null;
 }
 
-async function manifestsForProtectedLog(tabUrl, pssh, amazonEpisodeIdentity, keys = []) {
-    const available = manifests.get(tabUrl) || [];
+async function manifestsForProtectedLog(tabUrl, pssh, amazonEpisodeIdentity, keys = [], availableOverride = null) {
+    const available = availableOverride || manifests.get(tabUrl) || [];
     if (isMaxPageUrl(tabUrl)) {
         await Promise.all(available.map(async (manifest) => {
             if (!isMaxMediaManifestUrl(manifest.url) || manifest.maxContentPeriodId) {
@@ -125,7 +232,7 @@ async function manifestsForProtectedLog(tabUrl, pssh, amazonEpisodeIdentity, key
     }
     let matching = available;
     if (pssh) {
-        const psshAware = available.filter((manifest) => Array.isArray(manifest.psshValues) && manifest.psshValues.length > 0);
+        const psshAware = matching.filter((manifest) => Array.isArray(manifest.psshValues) && manifest.psshValues.length > 0);
         if (psshAware.length > 0) {
             matching = psshAware.filter((manifest) => manifest.psshValues.includes(pssh));
             // Never combine keys with a manifest that advertises a different
@@ -142,6 +249,27 @@ async function manifestsForProtectedLog(tabUrl, pssh, amazonEpisodeIdentity, key
             && manifest.amazonEpisodeIdentity.detailUrl === amazonEpisodeIdentity.detailUrl
     );
     return identityMatching.length > 0 ? identityMatching : matching;
+}
+
+function maxWatchId(value) {
+    try {
+        const parsed = new URL(value);
+        return isMaxPageUrl(value)
+            ? parsed.pathname.match(/\/video\/watch\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase() || ''
+            : '';
+    } catch {
+        return '';
+    }
+}
+
+function maxMetadataLinkForCapture(tabId, tabUrl = '') {
+    return maxEpisodeMetadataLinks.get(maxWatchId(tabUrl))
+        || maxMetadataLinks.get(tabId)
+        || '';
+}
+
+function maxEpisodeIdentityForCapture(tabUrl = '') {
+    return maxEpisodeIdentities.get(maxWatchId(tabUrl)) || null;
 }
 
 function isDisneyPlusPageUrl(value) {
@@ -234,7 +362,7 @@ function clearMultiModeProtectedTimer(tabId) {
 function dispatchMultiModeCaptureReady(tabId) {
     const state = multiModeCaptures.get(tabId);
     if (!state || state.readySent) {
-        return;
+        return null;
     }
     const selected = multiModeCaptures.bestManifest(tabId);
     if (selected) {
@@ -246,8 +374,13 @@ function dispatchMultiModeCaptureReady(tabId) {
     }
     const ready = multiModeCaptures.createReadyCapture(tabId, state.protectedResult || {});
     if (ready) {
+        // Carry the launchable capture on the same event that Queue Mode has
+        // already proven it receives. This avoids a second background lookup
+        // between displaying "Command ready" and launching the Companion.
+        recordProviderCaptureStage(tabId, 'command-ready', null, ready);
         sendMultiModeEvent({ type: "MULTI_MODE_CAPTURE_READY", ...ready });
     }
+    return ready;
 }
 
 function scheduleMultiModeProtectedCapture(tabId) {
@@ -258,16 +391,19 @@ function scheduleMultiModeProtectedCapture(tabId) {
     } catch {
         // Non-page captures retain the normal protected settle time.
     }
-    if (multiModeProtectedTimers.has(tabId) && !isAmazonPrime) {
+    const isCrunchyroll = state?.provider === 'crunchyroll';
+    if (multiModeProtectedTimers.has(tabId) && !isAmazonPrime && !isCrunchyroll) {
         return;
     }
-    if (isAmazonPrime) {
+    if (isAmazonPrime || isCrunchyroll) {
         clearMultiModeProtectedTimer(tabId);
     }
     multiModeProtectedTimers.set(tabId, setTimeout(() => {
         multiModeProtectedTimers.delete(tabId);
         dispatchMultiModeCaptureReady(tabId);
-    }, isAmazonPrime ? amazonPrimeProtectedSettleMs : multiModeProtectedSettleMs));
+    }, isAmazonPrime
+        ? amazonPrimeProtectedSettleMs
+        : (isCrunchyroll ? crunchyrollProtectedSettleMs : multiModeProtectedSettleMs)));
 }
 
 function emitMultiModeCaptureReady(tabId, protectedResult = null) {
@@ -277,16 +413,20 @@ function emitMultiModeCaptureReady(tabId, protectedResult = null) {
         state.protectedResult = protectedResult;
     }
     if (state?.protected) {
-        scheduleMultiModeProtectedCapture(tabId);
+        // Max reaches this point only after its keyed programme manifest has
+        // been selected from ads and bumpers. Publish that complete sparkled
+        // capture immediately so Queue Mode launches the same command already
+        // visible in the popup. Keep the settle timer only as a fallback when
+        // the matching manifest has not finished entering capture state yet.
+        if (state.provider !== 'max' || !protectedResult || !dispatchMultiModeCaptureReady(tabId)) {
+            scheduleMultiModeProtectedCapture(tabId);
+        }
     } else {
         dispatchMultiModeCaptureReady(tabId);
     }
 }
 
 function recordMultiModeManifest(tabId, manifest) {
-    if (isCrunchyrollProtectedManifest(manifest?.url)) {
-        markMultiModeProtected(tabId);
-    }
     const state = multiModeCaptures.recordManifest(tabId, manifest);
     if (!state || state.readySent) {
         return;
@@ -313,6 +453,210 @@ function recordMultiModeManifest(tabId, manifest) {
 function markMultiModeProtected(tabId) {
     if (multiModeCaptures.markProtected(tabId)) {
         clearMultiModePublicTimer(tabId);
+    }
+}
+
+function protectedLogCapturedAtMs(log) {
+    const exact = Number(log?.capturedAtMs || 0);
+    if (exact > 0) return exact;
+    return Number(log?.timestamp || 0) * 1000;
+}
+
+function dispatchFirstMaxSparkledCapture(tabId, log) {
+    const state = multiModeCaptures.get(tabId);
+    if (!state?.armed
+        || state.readySent
+        || state.provider !== 'max'
+        || Number(log?.tabId) !== Number(tabId)
+        || protectedLogCapturedAtMs(log) < Number(state.armedAtMs || state.registeredAtMs || 0)
+        || !hasUsableContentKeys(log?.keys || [])
+        || !Array.isArray(log?.manifests)
+        || !log.manifests[0]?.url) {
+        return false;
+    }
+    const manifest = prepareManifestForDispatch(
+        log.manifests[0],
+        state.pageUrl,
+        requests.get(log.manifests[0].url) || {},
+    );
+    const ready = {
+        jobId: state.jobId,
+        navigationId: state.navigationId,
+        capture: {
+            captureId: log.captureId || state.captureId || '',
+            capturedAtMs: Date.now(),
+            pageUrl: state.pageUrl,
+            manifest,
+            keys: log.keys,
+            pssh: log.pssh_data || null,
+            subtitles: log.subtitles || [],
+        },
+    };
+    // Use the same first fresh sparkled result and default manifest that the
+    // normal panel exposes. Queue Mode must not wait for a second match after
+    // the browser has already produced a runnable protected command.
+    state.protected = true;
+    state.protectedResult = { keys: log.keys, pssh: log.pssh_data || null };
+    state.readySent = true;
+    state.readyCapture = ready;
+    recordProviderCaptureStage(tabId, 'command-ready', null, ready);
+    sendMultiModeEvent({ type: 'MULTI_MODE_CAPTURE_READY', ...ready });
+    return true;
+}
+
+function rebindMatchingMaxSparkledLog(tabId, state) {
+    if (!state?.armed || state.provider !== 'max') return null;
+    const freshManifests = [...state.manifests.values()].filter((manifest) =>
+        Number(manifest.capturedAtMs || 0) >= Number(state.armedAtMs || state.registeredAtMs || 0)
+    );
+    if (freshManifests.length === 0) return null;
+    for (const log of [...logs].reverse()) {
+        if (log.type === 'PUBLIC' || !hasUsableContentKeys(log.keys || [])) continue;
+        const matching = selectMaxManifestForKeys(freshManifests, log.keys || []);
+        if (matching.length === 0) continue;
+        return {
+            ...log,
+            tabId,
+            captureId: state.captureId || '',
+            url: state.pageUrl,
+            capturedAtMs: Date.now(),
+            manifests: matching,
+            maxMetadataDetailUrl: maxMetadataLinkForCapture(tabId, state.pageUrl),
+            maxEpisodeIdentity: maxEpisodeIdentityForCapture(state.pageUrl),
+        };
+    }
+    return null;
+}
+
+function firstFreshMaxPanelSparkle(tabId, state) {
+    if (!state?.armed || state.provider !== 'max') return null;
+    const armedAtMs = Number(state.armedAtMs || state.registeredAtMs || 0);
+    const log = logs
+        .filter((candidate) =>
+            candidate.type !== 'PUBLIC'
+            && protectedLogCapturedAtMs(candidate) >= armedAtMs
+            && hasUsableContentKeys(candidate.keys || [])
+            && Array.isArray(candidate.manifests)
+            && candidate.manifests.some((manifest) => isMaxMediaManifestUrl(manifest.url))
+        )
+        .sort((left, right) => protectedLogCapturedAtMs(left) - protectedLogCapturedAtMs(right))[0];
+    if (!log) return null;
+    const maxManifests = log.manifests.filter((manifest) => isMaxMediaManifestUrl(manifest.url));
+    return {
+        ...log,
+        tabId,
+        captureId: state.captureId || log.captureId || '',
+        url: state.pageUrl,
+        capturedAtMs: Date.now(),
+        manifests: maxManifests,
+        maxMetadataDetailUrl: maxMetadataLinkForCapture(tabId, state.pageUrl),
+        maxEpisodeIdentity: maxEpisodeIdentityForCapture(state.pageUrl),
+    };
+}
+
+function emitProtectedLogToMultiMode(tabId, log) {
+    const state = multiModeCaptures.get(tabId);
+    let currentLog = log;
+    const isArmedMax = state?.armed && state.provider === 'max';
+    const logPredatesCurrentMaxCapture = isArmedMax && (
+        Number(log?.tabId) !== Number(tabId)
+        || protectedLogCapturedAtMs(log) < Number(state.armedAtMs || state.registeredAtMs || 0)
+    );
+    if (logPredatesCurrentMaxCapture && hasUsableContentKeys(log?.keys || [])) {
+        // A repeated Max playback can reuse an already-cached key log. The
+        // popup may legitimately show that sparkle immediately, but Queue Mode
+        // must never reuse its stale signed MPD or former tab identity. Bind
+        // those keys only to a matching manifest observed by this armed worker.
+        const currentManifests = selectMaxManifestForKeys(
+            [...state.manifests.values()],
+            log.keys || [],
+        );
+        markMultiModeProtected(tabId);
+        state.protectedResult = { keys: log.keys || [], pssh: log.pssh_data || null };
+        if (currentManifests.length > 0) {
+            currentLog = {
+                ...log,
+                tabId,
+                captureId: state.captureId || '',
+                url: state.pageUrl,
+                capturedAtMs: Date.now(),
+                manifests: currentManifests,
+            };
+        } else {
+            emitMultiModeCaptureReady(tabId, state.protectedResult);
+            return;
+        }
+    }
+    if (dispatchFirstMaxSparkledCapture(tabId, currentLog)) return;
+    if (state?.armed) {
+        const isCurrentMaxQueueLog = state.provider === 'max'
+            && Number(currentLog.tabId) === Number(tabId)
+            && protectedLogCapturedAtMs(currentLog) >= Number(state.armedAtMs || state.registeredAtMs || 0)
+            && hasUsableContentKeys(currentLog.keys || []);
+        if (isCurrentMaxQueueLog) {
+            // Max changes its page-side capture identity while moving from the
+            // opening bumper into the programme. The panel's sparkled log is
+            // still authoritative when it belongs to this exact armed worker
+            // tab and its keys match the selected programme manifest.
+            markMultiModeProtected(tabId);
+        }
+        const protectedManifests = isCurrentMaxQueueLog
+            ? selectMaxManifestForKeys(currentLog.manifests || [], currentLog.keys || [])
+            : (currentLog.manifests || []);
+        for (const manifest of protectedManifests) {
+            multiModeCaptures.recordManifest(tabId, prepareManifestForDispatch(
+                isCurrentMaxQueueLog
+                    ? { ...manifest, captureId: state.captureId || manifest.captureId || '' }
+                    : manifest,
+                state.pageUrl,
+                requests.get(manifest.url) || {},
+            ));
+        }
+        for (const subtitle of currentLog.subtitles || []) {
+            multiModeCaptures.recordSubtitle(tabId, subtitle);
+        }
+    }
+    emitMultiModeCaptureReady(tabId, {
+        keys: currentLog.keys || [],
+        pssh: currentLog.pssh_data || null,
+    });
+}
+
+async function reconcileLateManifestWithProtectedLogs(tabId, tabUrl) {
+    const queueState = multiModeCaptures.get(tabId);
+    const allowMaxCaptureRotation = isMaxCaptureTab(tabId);
+    const armedAtMs = Number(queueState?.armedAtMs || queueState?.registeredAtMs || 0);
+    const candidates = logs.filter((log) =>
+        log.type !== 'PUBLIC'
+        && (log.tabId === tabId || log.url === tabUrl)
+        && protectedLogCapturedAtMs(log) >= armedAtMs
+        && (allowMaxCaptureRotation
+            || !queueState?.captureId
+            || !log.captureId
+            || log.captureId === queueState.captureId)
+        && Date.now() - protectedLogCapturedAtMs(log) <= subtitleCaptureWindowMs
+    );
+    for (const log of candidates) {
+        const captureId = log.captureId || providerCaptureIdForTab(tabId);
+        const sameCapture = (captureId || allowMaxCaptureRotation)
+            ? manifestsForTabCapture(tabId, captureId)
+            : [];
+        const matching = await manifestsForProtectedLog(
+            log.url,
+            log.pssh_data,
+            log.amazonEpisodeIdentity,
+            log.keys || [],
+            sameCapture.length > 0 ? sameCapture : (manifests.get(tabUrl) || []),
+        );
+        if (matching.length === 0) continue;
+        log.tabId = tabId;
+        log.captureId = captureId;
+        log.manifests = matching;
+        recordProtectedCommandStages(tabId, log);
+        if (log.pssh_data) {
+            await AsyncLocalStorage.setStorage({ [log.pssh_data]: log });
+        }
+        emitProtectedLogToMultiMode(tabId, log);
     }
 }
 
@@ -444,6 +788,7 @@ function addManifest(tabUrl, manifest) {
         existing.headers = manifest.headers || existing.headers;
         existing.durationSeconds = manifest.durationSeconds || existing.durationSeconds || null;
         existing.psshValues = manifest.psshValues?.length ? manifest.psshValues : (existing.psshValues || []);
+        existing.manifestBodyBase64 = manifest.manifestBodyBase64 || existing.manifestBodyBase64 || '';
         existing.amazonEpisodeIdentity = manifest.amazonEpisodeIdentity || existing.amazonEpisodeIdentity || null;
         existing.maxContentPeriodId = manifest.maxContentPeriodId || existing.maxContentPeriodId || null;
         existing.maxContentPeriodIds = manifest.maxContentPeriodIds?.length
@@ -452,6 +797,12 @@ function addManifest(tabUrl, manifest) {
         existing.maxContentDurationSeconds = manifest.maxContentDurationSeconds || existing.maxContentDurationSeconds || null;
         existing.maxVideoTracks = manifest.maxVideoTracks?.length ? manifest.maxVideoTracks : (existing.maxVideoTracks || []);
         existing.maxAudioTracks = manifest.maxAudioTracks?.length ? manifest.maxAudioTracks : (existing.maxAudioTracks || []);
+        existing.tabId = Number.isInteger(manifest.tabId) ? manifest.tabId : existing.tabId;
+        existing.captureId = manifest.captureId || existing.captureId || '';
+        existing.capturedAtMs = Math.max(
+            Number(existing.capturedAtMs || 0),
+            Number(manifest.capturedAtMs || 0),
+        );
         // The URL-only network observer sees every HLS file as a playlist.
         // Preserve the body-aware HLS master classification when it arrives.
         if (manifest.type === "HLS_MASTER" || existing.type !== "HLS_MASTER") {
@@ -463,13 +814,22 @@ function addManifest(tabUrl, manifest) {
     }
 
     if (isMaxPageUrl(tabUrl)) {
-        for (const log of logs.filter((item) => item.url === tabUrl)) {
-            const matching = selectMaxManifestForKeys(elements, log.keys);
+        for (const log of logs.filter((item) => item.type !== 'PUBLIC' && (
+            item.url === tabUrl
+            || (Number.isInteger(manifest.tabId) && item.tabId === manifest.tabId)
+            || (manifest.captureId && item.captureId === manifest.captureId)
+        ))) {
+            const candidates = (manifest.captureId || multiModeCaptures.get(manifest.tabId)?.provider === 'max')
+                ? manifestsForTabCapture(manifest.tabId, manifest.captureId)
+                : elements;
+            const matching = selectMaxManifestForKeys(candidates, log.keys);
             if (matching.length === 0) {
                 continue;
             }
+            log.captureId ||= manifest.captureId || '';
             log.manifests = matching;
             AsyncLocalStorage.setStorage({[log.pssh_data]: log}).catch(() => {});
+            emitProtectedLogToMultiMode(log.tabId, log);
         }
     }
     if (isDisneyPlusPageUrl(tabUrl)) {
@@ -562,7 +922,10 @@ function queuePublicManifest(tabUrl, manifest, tabId = -1) {
     const observedAt = Date.now();
     const timer = setTimeout(async () => {
         queuedPublicManifests.delete(identity);
-        if (protectedPages.get(tabUrl) >= observedAt || capturedPublicManifests.has(identity)) {
+        queuedPublicManifestTabs.delete(identity);
+        if (protectedPages.get(tabUrl) >= observedAt
+            || protectedTabs.get(tabId) >= observedAt
+            || capturedPublicManifests.has(identity)) {
             return;
         }
 
@@ -601,8 +964,11 @@ function queuePublicManifest(tabUrl, manifest, tabId = -1) {
 
         const log = {
             type: "PUBLIC",
+            tabId,
+            captureId: currentManifest.captureId || providerCaptureIdForTab(tabId),
             url: tabUrl,
             timestamp: Math.floor(Date.now() / 1000),
+            capturedAtMs: Date.now(),
             durationSeconds: getLongestManifestDuration(tabUrl),
             manifests: [{
                 ...currentManifest,
@@ -617,6 +983,7 @@ function queuePublicManifest(tabUrl, manifest, tabId = -1) {
         IconManager.setNotificationIcon();
     }, publicManifestCaptureDelayMs);
     queuedPublicManifests.set(identity, timer);
+    queuedPublicManifestTabs.set(identity, tabId);
 }
 
 function markPageProtected(tabUrl) {
@@ -664,6 +1031,9 @@ function observeManifestRequest(details) {
             type,
             url: details.url,
             headers: requests.get(details.url) || {},
+            tabId: owner.tabId,
+            captureId: providerCaptureIdForTab(owner.tabId),
+            capturedAtMs: Date.now(),
         };
         const isMaxProtected = isMaxProtectedManifest(owner.tabUrl, manifest.url);
         if (isMaxProtected) {
@@ -677,6 +1047,8 @@ function observeManifestRequest(details) {
             Object.assign(manifest, await inspectMaxDashUrl(manifest.url) || {});
         }
         addManifest(owner.tabUrl, manifest);
+        if (manifest.captureId) recordProviderCaptureStage(owner.tabId, 'manifest-observed');
+        await reconcileLateManifestWithProtectedLogs(owner.tabId, owner.tabUrl);
         if (!isMaxProtected) {
             queuePublicManifest(owner.tabUrl, manifest, owner.tabId);
         }
@@ -711,8 +1083,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
 );
 
 async function parseClearKey(body, sendResponse, tab_url, tab_id = -1) {
-    markPageProtected(tab_url);
-    markMultiModeProtected(tab_id);
+    markTabProtected(tab_id, tab_url);
     const clearkey = JSON.parse(atob(body));
 
     const formatted_keys = clearkey["keys"].map(key => ({
@@ -724,30 +1095,48 @@ async function parseClearKey(body, sendResponse, tab_url, tab_id = -1) {
 
     const existingLog = logs.find(log => log.pssh_data === pssh_data);
     if (existingLog) {
-        console.log("[WidevineProxy2]", `KEYS_ALREADY_RETRIEVED: ${pssh_data}`);
-        emitMultiModeCaptureReady(tab_id, { keys: existingLog.keys || formatted_keys, pssh: pssh_data });
+        if (!providerCaptureIdForTab(tab_id)) {
+            console.log("[WidevineProxy2]", `KEYS_ALREADY_RETRIEVED: ${pssh_data}`);
+        }
+        emitProtectedLogToMultiMode(tab_id, existingLog);
         sendResponse();
         return;
     }
 
-    console.log("[WidevineProxy2]", "CLEARKEY KEYS", formatted_keys, tab_url);
+    if (!providerCaptureIdForTab(tab_id)) {
+        console.log("[WidevineProxy2]", "CLEARKEY KEYS", formatted_keys, tab_url);
+    }
     const amazonEpisodeIdentity = amazonEpisodeIdentityForTab(tab_id, tab_url, pssh_data);
+    const captureId = providerCaptureIdForTab(tab_id);
+    const capturedManifests = captureId ? manifestsForTabCapture(tab_id, captureId) : [];
     const log = {
         type: "CLEARKEY",
+        tabId: tab_id,
+        captureId: providerCaptureIdForTab(tab_id),
         pssh_data: pssh_data,
         keys: formatted_keys,
         url: tab_url,
         timestamp: Math.floor(Date.now() / 1000),
-        manifests: await manifestsForProtectedLog(tab_url, pssh_data, amazonEpisodeIdentity, formatted_keys),
+        capturedAtMs: Date.now(),
+        manifests: await manifestsForProtectedLog(
+            tab_url,
+            pssh_data,
+            amazonEpisodeIdentity,
+            formatted_keys,
+            capturedManifests.length ? capturedManifests : null,
+        ),
         subtitles: getSubtitlesNearTime(tab_url, Date.now()),
         amazonEpisodeIdentity,
-        maxMetadataDetailUrl: maxMetadataLinks.get(tab_id) || '',
+        maxMetadataDetailUrl: maxMetadataLinkForCapture(tab_id, tab_url),
+        maxEpisodeIdentity: maxEpisodeIdentityForCapture(tab_url),
         disneyMetadataDetailUrl: disneyMetadataLinks.get(tab_id) || '',
     }
     logs.push(log);
+    recordProviderCaptureStage(tab_id, 'keys-extracted');
+    recordProtectedCommandStages(tab_id, log);
 
     await AsyncLocalStorage.setStorage({[pssh_data]: log});
-    emitMultiModeCaptureReady(tab_id, { keys: formatted_keys, pssh: pssh_data });
+    emitProtectedLogToMultiMode(tab_id, log);
     subtitles.delete(tab_url);
     sendResponse();
 }
@@ -785,9 +1174,11 @@ async function generateChallenge(body, sendResponse, tab_id = -1) {
     const pssh = Session.psshDataToPsshBoxB64(pssh_data);
     const existingLog = logs.find(log => log.pssh_data === pssh);
     if (existingLog) {
-        console.log("[WidevineProxy2]", `KEYS_ALREADY_RETRIEVED: ${Util.b64.encode(pssh_data)}`);
+        if (!providerCaptureIdForTab(tab_id)) {
+            console.log("[WidevineProxy2]", `KEYS_ALREADY_RETRIEVED: ${Util.b64.encode(pssh_data)}`);
+        }
         markMultiModeProtected(tab_id);
-        emitMultiModeCaptureReady(tab_id, { keys: existingLog.keys || [], pssh });
+        emitProtectedLogToMultiMode(tab_id, existingLog);
         // A cached result can satisfy Queue Mode, but the fresh browser
         // request must still be intercepted and replaced.
     }
@@ -825,8 +1216,7 @@ async function generateChallenge(body, sendResponse, tab_id = -1) {
 }
 
 async function parseLicense(body, sendResponse, tab_url, tab_id = -1) {
-    markPageProtected(tab_url);
-    markMultiModeProtected(tab_id);
+    markTabProtected(tab_id, tab_url);
     const license = Util.b64.decode(body);
     const signed_license_message = SignedMessage.decode(license);
 
@@ -847,24 +1237,40 @@ async function parseLicense(body, sendResponse, tab_url, tab_id = -1) {
     const keys = await loadedSession.parseLicense(license);
     const pssh = loadedSession.getPSSH();
 
-    console.log("[WidevineProxy2]", "KEYS", JSON.stringify(keys), tab_url);
+    if (!providerCaptureIdForTab(tab_id)) {
+        console.log("[WidevineProxy2]", "KEYS", JSON.stringify(keys), tab_url);
+    }
     const amazonEpisodeIdentity = amazonEpisodeIdentityForTab(tab_id, tab_url, pssh);
+    const captureId = providerCaptureIdForTab(tab_id);
+    const capturedManifests = captureId ? manifestsForTabCapture(tab_id, captureId) : [];
     const log = {
         type: "WIDEVINE",
+        tabId: tab_id,
+        captureId: providerCaptureIdForTab(tab_id),
         pssh_data: pssh,
         keys: keys,
         url: tab_url,
         timestamp: Math.floor(Date.now() / 1000),
-        manifests: await manifestsForProtectedLog(tab_url, pssh, amazonEpisodeIdentity, keys),
+        capturedAtMs: Date.now(),
+        manifests: await manifestsForProtectedLog(
+            tab_url,
+            pssh,
+            amazonEpisodeIdentity,
+            keys,
+            capturedManifests.length ? capturedManifests : null,
+        ),
         subtitles: getSubtitlesNearTime(tab_url, Date.now()),
         amazonEpisodeIdentity,
-        maxMetadataDetailUrl: maxMetadataLinks.get(tab_id) || '',
+        maxMetadataDetailUrl: maxMetadataLinkForCapture(tab_id, tab_url),
+        maxEpisodeIdentity: maxEpisodeIdentityForCapture(tab_url),
         disneyMetadataDetailUrl: disneyMetadataLinks.get(tab_id) || '',
     }
     logs.push(log);
+    recordProviderCaptureStage(tab_id, 'keys-extracted');
+    recordProtectedCommandStages(tab_id, log);
     await AsyncLocalStorage.setStorage({[pssh]: log});
     IconManager.setNotificationIcon();
-    emitMultiModeCaptureReady(tab_id, { keys, pssh });
+    emitProtectedLogToMultiMode(tab_id, log);
 
     subtitles.delete(tab_url);
     sessions.delete(loaded_request_id);
@@ -887,9 +1293,11 @@ async function generateChallengeRemote(body, sendResponse, tab_id = -1) {
 
     const existingLog = logs.find(log => log.pssh_data === pssh);
     if (existingLog) {
-        console.log("[WidevineProxy2]", `KEYS_ALREADY_RETRIEVED: ${Util.b64.encode(pssh_data)}`);
+        if (!providerCaptureIdForTab(tab_id)) {
+            console.log("[WidevineProxy2]", `KEYS_ALREADY_RETRIEVED: ${Util.b64.encode(pssh_data)}`);
+        }
         markMultiModeProtected(tab_id);
-        emitMultiModeCaptureReady(tab_id, { keys: existingLog.keys || [], pssh });
+        emitProtectedLogToMultiMode(tab_id, existingLog);
         // A cached result can satisfy Queue Mode, but the fresh browser
         // request must still be intercepted and replaced.
     }
@@ -920,8 +1328,7 @@ async function generateChallengeRemote(body, sendResponse, tab_id = -1) {
 }
 
 async function parseLicenseRemote(body, sendResponse, tab_url, tab_id = -1) {
-    markPageProtected(tab_url);
-    markMultiModeProtected(tab_id);
+    markTabProtected(tab_id, tab_url);
     const license = Util.b64.decode(body);
     const signed_license_message = SignedMessage.decode(license);
 
@@ -960,23 +1367,39 @@ async function parseLicenseRemote(body, sendResponse, tab_url, tab_id = -1) {
 
     const keys = returned_keys.map(({ key, key_id }) => ({ k: key, kid: key_id }));
 
-    console.log("[WidevineProxy2]", "KEYS", JSON.stringify(keys), tab_url);
+    if (!providerCaptureIdForTab(tab_id)) {
+        console.log("[WidevineProxy2]", "KEYS", JSON.stringify(keys), tab_url);
+    }
     const amazonEpisodeIdentity = amazonEpisodeIdentityForTab(tab_id, tab_url, session_id.pssh);
+    const captureId = providerCaptureIdForTab(tab_id);
+    const capturedManifests = captureId ? manifestsForTabCapture(tab_id, captureId) : [];
     const log = {
         type: "WIDEVINE",
+        tabId: tab_id,
+        captureId: providerCaptureIdForTab(tab_id),
         pssh_data: session_id.pssh,
         keys: keys,
         url: tab_url,
         timestamp: Math.floor(Date.now() / 1000),
-        manifests: await manifestsForProtectedLog(tab_url, session_id.pssh, amazonEpisodeIdentity, keys),
+        capturedAtMs: Date.now(),
+        manifests: await manifestsForProtectedLog(
+            tab_url,
+            session_id.pssh,
+            amazonEpisodeIdentity,
+            keys,
+            capturedManifests.length ? capturedManifests : null,
+        ),
         subtitles: getSubtitlesNearTime(tab_url, Date.now()),
         amazonEpisodeIdentity,
-        maxMetadataDetailUrl: maxMetadataLinks.get(tab_id) || '',
+        maxMetadataDetailUrl: maxMetadataLinkForCapture(tab_id, tab_url),
+        maxEpisodeIdentity: maxEpisodeIdentityForCapture(tab_url),
         disneyMetadataDetailUrl: disneyMetadataLinks.get(tab_id) || '',
     }
     logs.push(log);
+    recordProviderCaptureStage(tab_id, 'keys-extracted');
+    recordProtectedCommandStages(tab_id, log);
     await AsyncLocalStorage.setStorage({[session_id.pssh]: log});
-    emitMultiModeCaptureReady(tab_id, { keys, pssh: session_id.pssh });
+    emitProtectedLogToMultiMode(tab_id, log);
 
     subtitles.delete(tab_url);
     sessions.delete(loaded_request_id);
@@ -987,8 +1410,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
         const tab_url = sender.tab ? sender.tab.url : null;
         const tab_id = sender.tab?.id ?? -1;
+        const providerCapture = rememberProviderCapture(tab_id, sender.frameId, message, tab_url);
 
         switch (message.type) {
+            case "CAPTURE_STAGE": {
+                if (!providerCapture) {
+                    sendResponse({ ok: false });
+                    break;
+                }
+                const stage = String(message.body || '');
+                recordProviderCaptureStage(tab_id, stage, providerCapture);
+                if (stage === 'eme-message') {
+                    markTabProtected(tab_id, tab_url);
+                }
+                if (stage === 'keys-extracted') {
+                    markTabProtected(tab_id, tab_url);
+                }
+                sendResponse({ ok: true });
+                break;
+            }
             case "AMAZON_PLAYBACK_IDENTITY": {
                 let identity = null;
                 try {
@@ -1008,12 +1448,46 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 break;
             }
             case "MAX_METADATA_LINK": {
-                const detailUrl = String(message.body || '');
+                let detailUrl = String(message.body || '');
+                let episodeIds = [];
+                let episodeIdentities = {};
+                try {
+                    const payload = JSON.parse(detailUrl);
+                    if (payload && typeof payload === 'object') {
+                        detailUrl = String(payload.detailUrl || '');
+                        episodeIds = Array.isArray(payload.episodeIds) ? payload.episodeIds : [];
+                        episodeIdentities = payload.episodeIdentities && typeof payload.episodeIdentities === 'object'
+                            ? payload.episodeIdentities
+                            : {};
+                    }
+                } catch {
+                    // Older page scripts send the canonical URL directly.
+                }
                 const canonicalDetailUrl = canonicalMaxShowUrlForBackground(detailUrl);
                 if (canonicalDetailUrl) {
                     maxMetadataLinks.set(tab_id, canonicalDetailUrl);
+                    for (const episodeId of episodeIds) {
+                        const normalizedId = String(episodeId || '').toLowerCase();
+                        if (/^[0-9a-f-]{36}$/.test(normalizedId)) {
+                            maxEpisodeMetadataLinks.set(normalizedId, canonicalDetailUrl);
+                        }
+                    }
+                    for (const [episodeId, identity] of Object.entries(episodeIdentities)) {
+                        const normalizedId = String(episodeId || '').toLowerCase();
+                        if (/^[0-9a-f-]{36}$/.test(normalizedId) && identity && typeof identity === 'object') {
+                            maxEpisodeIdentities.set(normalizedId, {
+                                seriesTitle: String(identity.seriesTitle || ''),
+                                seasonNumber: Number(identity.seasonNumber) || 0,
+                                episodeNumber: Number(identity.episodeNumber) || 0,
+                                episodeTitle: String(identity.episodeTitle || ''),
+                            });
+                        }
+                    }
+                    const currentEpisodeId = maxWatchId(tab_url);
+                    if (currentEpisodeId) maxEpisodeMetadataLinks.set(currentEpisodeId, canonicalDetailUrl);
                     for (const log of logs.filter((item) => item.url === tab_url)) {
                         log.maxMetadataDetailUrl = canonicalDetailUrl;
+                        log.maxEpisodeIdentity = maxEpisodeIdentityForCapture(log.url);
                         if (log.pssh_data) {
                             AsyncLocalStorage.setStorage({[log.pssh_data]: log}).catch(() => {});
                         }
@@ -1040,16 +1514,83 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 }
                 break;
             }
-            case "MULTI_MODE_BEGIN_CAPTURE":
+            case "MULTI_MODE_BEGIN_CAPTURE": {
+                const captureTabId = Number(message.tabId);
+                clearMultiModePublicTimer(captureTabId);
+                clearMultiModeProtectedTimer(captureTabId);
+                activeProviderCaptureByTab.delete(captureTabId);
+                for (const [captureId, capture] of providerCaptures) {
+                    if (capture.tabId === captureTabId) providerCaptures.delete(captureId);
+                }
                 multiModeCaptures.register({
-                    tabId: Number(message.tabId),
+                    tabId: captureTabId,
                     jobId: message.jobId,
                     navigationId: message.navigationId,
                     pageUrl: message.pageUrl,
+                    provider: message.provider,
                     amazonEpisodeIdentity: message.amazonEpisodeIdentity,
                 });
+                // Queue awaits this response before asking Firefox to navigate.
+                // Arm now so a provider request emitted before tabs.onUpdated's
+                // loading notification cannot be rejected as pre-capture.
+                multiModeCaptures.arm(captureTabId, message.pageUrl);
+                if (message.provider === 'max') {
+                    const canonicalDetailUrl = canonicalMaxShowUrlForBackground(message.metadataDetailUrl);
+                    if (canonicalDetailUrl) {
+                        maxMetadataLinks.set(captureTabId, canonicalDetailUrl);
+                        const episodeId = maxWatchId(message.pageUrl);
+                        if (episodeId) maxEpisodeMetadataLinks.set(episodeId, canonicalDetailUrl);
+                        if (episodeId && message.maxEpisodeIdentity) {
+                            maxEpisodeIdentities.set(episodeId, message.maxEpisodeIdentity);
+                        }
+                    }
+                }
                 sendResponse({ ok: true });
                 break;
+            }
+            case "MULTI_MODE_GET_CAPTURE_READY": {
+                const captureTabId = Number(message.tabId);
+                const captureState = multiModeCaptures.get(captureTabId);
+                if (!captureState
+                    || captureState.jobId !== String(message.jobId)
+                    || captureState.navigationId !== String(message.navigationId)) {
+                    sendResponse({ ok: false, ready: null });
+                    break;
+                }
+                const latestLog = [...logs].reverse().find((log) =>
+                    log.type !== 'PUBLIC'
+                    && protectedLogCapturedAtMs(log) >= Number(
+                        captureState.armedAtMs || captureState.registeredAtMs || 0,
+                    )
+                    && (captureState.provider === 'max' && log.tabId === captureTabId
+                        || !captureState.captureId
+                        || !log.captureId
+                        || log.captureId === captureState.captureId)
+                    && (log.tabId === captureTabId
+                        || (maxWatchId(log.url)
+                            && maxWatchId(log.url) === maxWatchId(captureState.pageUrl)))
+                    && Array.isArray(log.manifests)
+                    && log.manifests.length > 0
+                );
+                if (latestLog) {
+                    emitProtectedLogToMultiMode(captureTabId, latestLog);
+                }
+                if (!captureState.readyCapture && captureState.provider === 'max') {
+                    const panelSparkle = firstFreshMaxPanelSparkle(captureTabId, captureState);
+                    if (panelSparkle) emitProtectedLogToMultiMode(captureTabId, panelSparkle);
+                }
+                if (!captureState.readyCapture && captureState.provider === 'max') {
+                    const reboundLog = rebindMatchingMaxSparkledLog(captureTabId, captureState);
+                    if (reboundLog) emitProtectedLogToMultiMode(captureTabId, reboundLog);
+                }
+                const ready = captureState.readyCapture
+                    || multiModeCaptures.createReadyCapture(
+                        captureTabId,
+                        captureState.protectedResult || {},
+                    );
+                sendResponse({ ok: true, ready });
+                break;
+            }
             case "MULTI_MODE_END_CAPTURE":
                 clearMultiModePublicTimer(Number(message.tabId));
                 clearMultiModeProtectedTimer(Number(message.tabId));
@@ -1068,8 +1609,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 // An EME challenge is definitive protected-playback activity.
                 // Mark it before the license round trip so a slow server cannot
                 // briefly publish the same manifest as a public stream.
-                markPageProtected(tab_url);
-                markMultiModeProtected(tab_id);
+                markTabProtected(tab_id, tab_url);
 
                 try {
                     JSON.parse(atob(message.body));
@@ -1135,6 +1675,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             case "GET_LOGS":
                 sendResponse(logs);
                 break;
+            case "MAX_RESOLVE_CATALOG_URL": {
+                const episodeId = String(message.episodeId || '').toLowerCase();
+                let catalogUrl = /^[0-9a-f-]{36}$/.test(episodeId)
+                    ? maxEpisodeMetadataLinks.get(episodeId) || ''
+                    : '';
+                if (!catalogUrl && episodeId) {
+                    const matchingTabs = (await chrome.tabs.query({})).filter((tab) =>
+                        maxWatchId(tab.url) === episodeId && maxMetadataLinks.has(tab.id)
+                    );
+                    const candidates = [...new Set(matchingTabs.map((tab) => maxMetadataLinks.get(tab.id)).filter(Boolean))];
+                    if (candidates.length === 1) catalogUrl = candidates[0];
+                }
+                sendResponse({ catalogUrl });
+                break;
+            }
+            case "MULTI_MODE_CLAIM_MAX_SPARKLE": {
+                const identity = String(message.identity || '');
+                if (!identity || maxQueueSparkleLaunchClaims.has(identity)) {
+                    sendResponse({ claimed: false });
+                    break;
+                }
+                maxQueueSparkleLaunchClaims.set(identity, {
+                    navigationId: String(message.navigationId || ''),
+                    claimedAtMs: Date.now(),
+                });
+                sendResponse({ claimed: true });
+                break;
+            }
+            case "MULTI_MODE_RELEASE_MAX_SPARKLE": {
+                const identity = String(message.identity || '');
+                const claim = maxQueueSparkleLaunchClaims.get(identity);
+                if (claim?.navigationId === String(message.navigationId || '')) {
+                    maxQueueSparkleLaunchClaims.delete(identity);
+                }
+                sendResponse({ ok: true });
+                break;
+            }
             case "OPEN_PICKER_WVD":
                 chrome.windows.create({
                     url: 'picker/wvd/filePicker.html',
@@ -1163,16 +1740,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 break;
             case "CLEAR":
                 logs = [];
+                maxQueueSparkleLaunchClaims.clear();
                 manifests.clear();
                 subtitles.clear();
                 protectedPages.clear();
+                protectedTabs.clear();
+                providerCaptures.clear();
+                activeProviderCaptureByTab.clear();
                 queuedPublicManifests.forEach((timer) => clearTimeout(timer));
                 queuedPublicManifests.clear();
+                queuedPublicManifestTabs.clear();
                 capturedPublicManifests.clear();
                 jwMasterRecoveries.clear();
                 amazonEpisodeIdentities.clear();
                 maxDashInspections.clear();
                 maxMetadataLinks.clear();
+                maxEpisodeMetadataLinks.clear();
+                maxEpisodeIdentities.clear();
                 disneyMetadataLinks.clear();
                 multiModePublicTimers.forEach((timer) => clearTimeout(timer));
                 multiModePublicTimers.clear();
@@ -1188,7 +1772,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     url: parsed.url,
                     durationSeconds: parsed.durationSeconds || null,
                     psshValues: Array.isArray(parsed.psshValues) ? parsed.psshValues : [],
-                    headers: requests.has(parsed.url) ? requests.get(parsed.url) : [],
+                    manifestBodyBase64: String(parsed.manifestBodyBase64 || ''),
+                    headers: mergeCaptureHeaders(
+                        requests.has(parsed.url) ? requests.get(parsed.url) : {},
+                        parsed.requestHeaders && typeof parsed.requestHeaders === 'object'
+                            ? parsed.requestHeaders
+                            : {},
+                    ),
+                    captureId: providerCaptureIdForTab(tab_id),
+                    tabId: tab_id,
+                    capturedAtMs: Date.now(),
                     amazonEpisodeIdentity: parsed.amazonEpisodeIdentity || null,
                     maxContentPeriodId: parsed.maxContentPeriodId || null,
                     maxContentPeriodIds: Array.isArray(parsed.maxContentPeriodIds) ? parsed.maxContentPeriodIds : [],
@@ -1204,6 +1797,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     Object.assign(element, await inspectMaxDashUrl(element.url) || {});
                 }
                 addManifest(tab_url, element);
+                if (element.captureId) recordProviderCaptureStage(tab_id, 'manifest-observed');
+                await reconcileLateManifestWithProtectedLogs(tab_id, tab_url);
                 if (!isMaxProtected) {
                     queuePublicManifest(tab_url, element, tab_id);
                 }
@@ -1280,6 +1875,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     clearMultiModePublicTimer(tabId);
     clearMultiModeProtectedTimer(tabId);
     multiModeCaptures.release(tabId);
+    protectedTabs.delete(tabId);
+    activeProviderCaptureByTab.delete(tabId);
+    for (const [captureId, capture] of providerCaptures) {
+        if (capture.tabId === tabId) providerCaptures.delete(captureId);
+    }
     amazonEpisodeIdentities.delete(tabId);
     maxMetadataLinks.delete(tabId);
     disneyMetadataLinks.delete(tabId);
@@ -1296,9 +1896,20 @@ chrome.tabs.onCreated.addListener((tab) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     const state = multiModeCaptures.get(tabId);
     if (state && changeInfo.status === "loading") {
-        clearMultiModePublicTimer(tabId);
-        clearMultiModeProtectedTimer(tabId);
-        multiModeCaptures.arm(tabId, changeInfo.url || tab.url || state.pageUrl);
+        const nextPageUrl = changeInfo.url || tab.url || state.pageUrl;
+        if (!state.armed) {
+            clearMultiModePublicTimer(tabId);
+            clearMultiModeProtectedTimer(tabId);
+            multiModeCaptures.arm(tabId, nextPageUrl);
+        } else {
+            // Max and other single-page players can update their URL after
+            // the manifest/license pair arrives. Preserve that same job's
+            // capture and its pending dispatch timer until Queue Mode uses it.
+            state.pageUrl = String(nextPageUrl || state.pageUrl || '');
+            if (state.protected && state.protectedResult && !state.readySent) {
+                emitMultiModeCaptureReady(tabId);
+            }
+        }
     }
     if (changeInfo.status === "loading") {
         amazonEpisodeIdentities.delete(tabId);

@@ -207,6 +207,7 @@ button.secondary:hover { background: var(--lavender-soft); border-color: var(--l
 .expanded-only[hidden] { display: none !important; }
 
 #bbc-iplayer-normal-card[hidden],
+#netflix-normal-card[hidden],
 #paramountplus-normal-card[hidden],
 #paramountplus-normal-card .paramountplus-advanced-settings[hidden],
 #metadata-getter-detail-link-fields[hidden],

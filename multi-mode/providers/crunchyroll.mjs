@@ -169,9 +169,9 @@ export async function discoverCrunchyrollCatalog(url) {
             });
         }
         for (const episode of dataList(await apiGet(`seasons/${seasonId}/episodes`))) {
-            const episodeNumber = integer(episode.episode_number);
-            const position = `${seasonNumber}:${episodeNumber}`;
-            if (episodeNumber <= 0 || seenPositions.has(position)) {
+            const providerEpisodeNumber = integer(episode.episode_number);
+            const position = `${seasonNumber}:${providerEpisodeNumber}`;
+            if (providerEpisodeNumber <= 0 || seenPositions.has(position)) {
                 continue;
             }
             const episodeId = preferredVersionId(episode.versions, cleanText(episode.id));
@@ -185,8 +185,9 @@ export async function discoverCrunchyrollCatalog(url) {
             grouped.get(seasonNumber).episodes.push({
                 id: `crunchyroll:${episodeId}`,
                 seasonNumber,
-                episodeNumber,
-                title: cleanText(episode.title) || `Episode ${episodeNumber}`,
+                episodeNumber: providerEpisodeNumber,
+                providerEpisodeNumber,
+                title: cleanText(episode.title) || `Episode ${providerEpisodeNumber}`,
                 description: cleanText(episode.description),
                 thumbnailUrl: thumbnailImage(episode.images),
                 durationMinutes: durationMs > 0 ? Math.max(1, Math.round(durationMs / 60000)) : 0,
@@ -199,7 +200,17 @@ export async function discoverCrunchyrollCatalog(url) {
         }
     }
     const seasons = [...grouped.values()].sort((left, right) => left.number - right.number);
-    seasons.forEach((season) => season.episodes.sort((left, right) => left.episodeNumber - right.episodeNumber));
+    seasons.forEach((season) => {
+        season.episodes.sort((left, right) => left.providerEpisodeNumber - right.providerEpisodeNumber);
+        const numbers = season.episodes.map((episode) => episode.providerEpisodeNumber);
+        const firstNumber = numbers[0] || 0;
+        const consecutive = numbers.every((number, index) => number === firstNumber + index);
+        if (firstNumber > 1 && consecutive) {
+            season.episodes.forEach((episode, index) => {
+                episode.episodeNumber = index + 1;
+            });
+        }
+    });
     if (!seasons.some((season) => season.episodes.length > 0)) {
         throw new Error('Crunchyroll returned no numbered episodes for this series.');
     }

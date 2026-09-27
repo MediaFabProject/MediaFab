@@ -58,6 +58,15 @@ test('Paramount+ has dedicated normal and Queue settings and needs no separate d
     assert.match(paramountPlusSettings, /advanced\.hidden = true/);
 });
 
+test('Netflix normal mode uses the requested NF detected label', () => {
+    assert.match(panel, /id="netflix-normal-card"/);
+    assert.match(panel, /<p class="eyebrow">External Backend<\/p><h2>NF Detected<\/h2>/);
+    assert.doesNotMatch(panel, /<h2>Netflix Detected<\/h2>/);
+    assert.match(panelScript, /discoverNetflixCatalog\(new URL\(activeNetflixUrl\)\)/);
+    assert.match(panelScript, /meta\[property="og:title"\]/);
+    assert.match(panelScript, /data-uia="video-title"/);
+});
+
 test('BBC iPlayer uses its required getter in normal and Queue Mode while Paramount+ remains the last provider card', () => {
     assert.match(panel, /id="bbc-iplayer-normal-card"/);
     assert.match(panel, /BBC iPlayer Detected/);
@@ -164,8 +173,18 @@ test('Queue source entry cards are independently collapsible and remembered by s
     assert.match(queue, /<h2>Seasons and Episodes<\/h2>[\s\S]*?class="collapse-toggle secondary"/);
 });
 
-test('Queue offers an English-only full subtitle setting', () => {
-    assert.match(queue, /<option value="english">English full subtitles only<\/option>/);
+test('individual and Queue Mode offer preferred subtitle language controls', () => {
+    assert.match(queue, /id="preferred-subtitle-language"/);
+    assert.match(queue, /id="only-preferred-subtitle-language"/);
+    assert.match(panel, /id="preferred-subtitle-language"/);
+    assert.match(panel, /id="only-preferred-subtitle-language"/);
+});
+
+test('Queue Mode selects the best audio track inside the chosen language', () => {
+    assert.match(queue, /id="audio-mode"/);
+    assert.match(queue, /Best preferred-language track/);
+    assert.match(queue, /id="preferred-audio-language"/);
+    assert.match(queueScript, /preferredAudioLanguage: elements\['preferred-audio-language'\]\.value/);
 });
 
 test('Queue Mode exposes the shared popup dark mode beside Companion status', () => {
@@ -210,6 +229,16 @@ test('normal Companion launch is explicit per captured command and never dispatc
     assert.match(panelScript, /userInitiated: true/);
     assert.match(panelScript, /capturedAtMs: Number\(result\.timestamp\) \* 1000/);
     assert.doesNotMatch(panelScript, /capture: \{ capturedAtMs: Date\.now\(\) \}/);
+    assert.match(panelScript, /chrome\.tabs\.query\(\{ active: true, currentWindow: true \}\)/);
+    assert.match(panelScript, /mediaTitleFromBrowserTab\(activeTab\?\.title\)/);
+    assert.match(panelScript, /maxEpisode\?\.seriesTitle/);
+    assert.match(panelScript, /maxEpisode\.seasonNumber/);
+    assert.match(panelScript, /maxEpisode\.episodeNumber/);
+    assert.match(panelScript, /Watch on Crunchyroll/);
+    assert.match(panelScript, /cleaned\.match\(\/\^\(\.\+\?\)\\s\+\\1\$\/i\)/);
+    assert.match(panelScript, /captureBelongsToActiveTab\(result\)/);
+    assert.match(panelScript, /This capture belongs to another tab or provider/);
+    assert.match(background, /type: "WIDEVINE",\s+tabId: tab_id/);
     assert.match(panelScript, /button\.hidden = !companionAvailable/);
     assert.match(panelScript, /class="companion-run-button"[^>]*hidden disabled>Run<\/button>/);
 });

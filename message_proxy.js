@@ -21,30 +21,107 @@ document.addEventListener('response', async (event) => {
     document.dispatchEvent(responseEvent);
 });
 
+const providerBridgeReadyEvent = 'mediafabProviderBridgeReady';
+const providerBridgePingEvent = 'mediafabProviderBridgePing';
+const providerBridgeRequestEvent = 'mediafabProviderBridgeRequest';
+const providerBridgeResponseEvent = 'mediafabProviderBridgeResponse';
+
+function announceProviderBridgeReady() {
+    document.dispatchEvent(new CustomEvent(providerBridgeReadyEvent));
+}
+
+document.addEventListener(providerBridgePingEvent, announceProviderBridgeReady);
+document.addEventListener(providerBridgeRequestEvent, async (event) => {
+    let detail = null;
+    try {
+        detail = typeof event.detail === 'string'
+            ? JSON.parse(event.detail)
+            : event.detail;
+    } catch {
+        return;
+    }
+    if (!detail?.requestId || !detail.type) return;
+    let body;
+    let error = '';
+    try {
+        body = await new Promise((resolve, reject) => {
+            chrome.runtime.sendMessage({
+                type: detail.type,
+                body: detail.body,
+                provider: detail.provider || '',
+                captureId: detail.captureId || '',
+            }, (response) => {
+                if (chrome.runtime.lastError) reject(chrome.runtime.lastError);
+                else resolve(response);
+            });
+        });
+    } catch (caught) {
+        error = caught?.message || String(caught);
+    }
+    document.dispatchEvent(new CustomEvent(providerBridgeResponseEvent, {
+        detail: JSON.stringify({ requestId: detail.requestId, body, error }),
+    }));
+});
+announceProviderBridgeReady();
+
 function findMultiModePlaybackControl() {
     const roots = [document];
+    let discoveredVideo = null;
+    let discoveredButton = null;
     for (let index = 0; index < roots.length; index += 1) {
         const root = roots[index];
         const video = root.querySelector?.('video');
-        if (video) {
-            return { video };
-        }
+        discoveredVideo ||= video || null;
         const button = root.querySelector?.([
             'button[aria-label*="play" i]',
+            'button[aria-label*="resume" i]',
             'button[title*="play" i]',
+            'button[title*="resume" i]',
             '[role="button"][aria-label*="play" i]',
+            '[role="button"][aria-label*="resume" i]',
             '[data-testid*="play" i]',
+            '[data-testid*="resume" i]',
         ].join(','));
-        if (button) {
-            return { button };
-        }
+        discoveredButton ||= button || null;
         root.querySelectorAll?.('*').forEach((element) => {
             if (element.shadowRoot) {
                 roots.push(element.shadowRoot);
             }
         });
     }
-    return {};
+    return { video: discoveredVideo, button: discoveredButton };
+}
+
+async function activateExactMaxQueuePlayer(targetUrl) {
+    let target;
+    try {
+        target = new URL(String(targetUrl || ''));
+    } catch {
+        return { activated: false, requiresUser: false };
+    }
+    const targetId = target.pathname.match(/\/video\/watch\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+    if (!targetId) {
+        return { activated: false, requiresUser: false };
+    }
+    const currentId = location.pathname.match(/\/video\/watch\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+    if (!/^play\.hbomax\.com$/i.test(location.hostname) || currentId !== targetId) {
+        return { activated: false, requiresUser: false };
+    }
+    const control = findMultiModePlaybackControl();
+    if (!control.video) {
+        return { activated: false, requiresUser: false };
+    }
+    if (!control.video.paused) {
+        return { activated: true, action: 'exact-player-playing' };
+    }
+    try {
+        await control.video.play();
+        return { activated: true, action: 'exact-player-video-play' };
+    } catch {
+        // Keep polling the exact routed player. Do not click a generic Max
+        // play/resume button because it can select a trailer or another item.
+        return { activated: false, requiresUser: false };
+    }
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -65,6 +142,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     (async () => {
+        if (message.provider === 'max') {
+            sendResponse(await activateExactMaxQueuePlayer(message.playbackUrl));
+            return;
+        }
         const control = findMultiModePlaybackControl();
         if (control.video) {
             if (!control.video.paused) {
