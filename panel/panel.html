@@ -185,6 +185,30 @@
             </div>
         </section>
 
+        <section class="card" id="hbo-max-normal-card" data-collapsible-section="hbo-max-detected" hidden>
+            <div class="card-heading">
+                <div><p class="eyebrow">HBO Max Detected</p><h2>Download Route</h2></div>
+                <div class="heading-actions">
+                    <label class="check-control" for="hbo-max-normal-use-unshackle">
+                        <input type="checkbox" id="hbo-max-normal-use-unshackle">
+                        <span>Use Unshackle</span>
+                    </label>
+                    <button type="button" class="collapse-toggle secondary" aria-expanded="true">Hide</button>
+                </div>
+            </div>
+            <div class="card-content">
+                <p id="hbo-max-normal-browser-note" class="card-description">Browser capture is selected. Protected captures and their runnable commands appear below.</p>
+                <div id="hbo-max-normal-backend-fields" hidden>
+                    <p class="card-description">Uses your locally configured Unshackle HBO Max backend. Account, cookie, proxy, CDM, and remote-service details stay outside MediaFab.</p>
+                    <div id="hbo-max-normal-settings-fields"></div>
+                    <label class="field-label" for="hbo-max-normal-preview">Backend options</label>
+                    <output id="hbo-max-normal-preview" class="code-preview"></output>
+                    <div class="button-row"><button type="button" id="hbo-max-normal-run">Run</button></div>
+                    <p id="hbo-max-normal-status" class="handoff-status" role="status"></p>
+                </div>
+            </div>
+        </section>
+
         <section class="card" id="netflix-normal-card" data-collapsible-section="netflix-detected" hidden>
             <div class="card-heading">
                 <div><p class="eyebrow">External Backend</p><h2>NF Detected</h2></div>
@@ -218,7 +242,7 @@
             <button type="button" id="clearLogs" class="secondary">Clear Logs</button>
         </div>
 
-        <section class="card keys-card">
+        <section class="card keys-card" id="captured-media-card">
             <div class="card-heading">
                 <div><p class="eyebrow">Captured</p><h2>Media and Keys</h2></div>
                 <button type="button" id="clear" class="secondary">Clear</button>

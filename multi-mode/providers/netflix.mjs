@@ -69,10 +69,39 @@ function graphqlData(page) {
     const match = String(page || '').match(
         /netflix\.reactContext\.models\.graphql\s*=\s*JSON\.parse\('(.*?)'\);/s,
     );
-    if (!match) return {};
+    if (match) {
+        try {
+            const payload = JSON.parse(decodeJavascriptString(match[1]));
+            if (payload?.data && typeof payload.data === 'object' && Object.keys(payload.data).length) {
+                return payload.data;
+            }
+        } catch {
+            // Try the current CLCS container below.
+        }
+    }
+
+    // Netflix's current logged-out title page keeps the provider graph inside
+    // the direct reactContext object while leaving models.graphql empty.
+    const contextMatch = String(page || '').match(
+        /netflix\.reactContext\s*=\s*(\{[\s\S]*?\})\s*;\s*<\/script>/i,
+    );
+    if (!contextMatch) return {};
     try {
-        const payload = JSON.parse(decodeJavascriptString(match[1]));
-        return payload?.data && typeof payload.data === 'object' ? payload.data : {};
+        const serialized = contextMatch[1].replace(/\\x([0-9a-f]{2})/gi, (_match, hex) =>
+            String.fromCharCode(Number.parseInt(hex, 16))
+        );
+        const context = JSON.parse(serialized);
+        const expectedShowId = cleanText(context?.models?.nmTitleGQL?.data?.metaData?.topLevelVideoId);
+        let show = null;
+        walk(context?.models?.graphqlClcs, (value) => {
+            if (show || cleanText(value?.__typename).toLowerCase() !== 'show') return;
+            if (!value?.seasons || !Array.isArray(value.seasons.edges)) return;
+            if (expectedShowId && cleanText(value.videoId) !== expectedShowId) return;
+            show = value;
+        });
+        if (!show) return {};
+        const showId = cleanText(show.videoId);
+        return { ROOT_QUERY: { videos: { [showId]: show } } };
     } catch {
         return {};
     }
@@ -133,6 +162,9 @@ function graphArtwork(record, artworkType) {
         if (key.startsWith('artwork(') && key.includes(token) && value?.available !== false && value?.url) {
             return cleanText(value.url);
         }
+    }
+    if (artworkType === 'MERCH_STILL') {
+        return cleanText(record?.merchStill300?.url || record?.artwork?.url);
     }
     return '';
 }

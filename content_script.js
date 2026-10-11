@@ -116,6 +116,10 @@
 
     const isDisneyPlusPage = /(^|\.)disneyplus\.com$/i.test(window.location.hostname)
         || /^https?:\/\/[^/]*\.?disneyplus\.com\//i.test(document.referrer || '');
+    const isTubiPage = /(^|\.)tubitv\.com$/i.test(window.location.hostname);
+    const tubiContentId = isTubiPage
+        ? window.location.pathname.match(/\/(?:tv-shows|movies)\/(\d+)(?:\/|$)/i)?.[1] || ''
+        : '';
     const amazonPrimeHostPattern = /(^|\.)(?:primevideo\.com|amazon\.(?:ae|ca|cn|com|de|eg|es|fr|in|it|nl|pl|sa|se|sg|co\.jp|co\.uk|com\.au|com\.be|com\.br|com\.mx|com\.tr))$/i;
     const isAmazonPrimeVideoPage = amazonPrimeHostPattern.test(window.location.hostname)
         || (() => {
@@ -300,6 +304,19 @@
     const isSubtitleFileUrl = (value) => subtitleFilePattern.test(value || "");
     const isSubtitlePlaylistUrl = (value) => subtitlePlaylistPattern.test(value || "");
     const isSubtitleAssetUrl = (value) => isSubtitleFileUrl(value) || isSubtitlePlaylistUrl(value);
+    const isCurrentTubiContentResponse = (value) => {
+        if (!tubiContentId) {
+            return false;
+        }
+        try {
+            const parsed = new URL(value, window.location.href);
+            return /(^|\.)content-cdn\.production-public\.tubi\.io$/i.test(parsed.hostname)
+                && /^\/api\/v3\/content\/?$/i.test(parsed.pathname)
+                && parsed.searchParams.get('content_id') === tubiContentId;
+        } catch {
+            return false;
+        }
+    };
     const isDisneyPlusSubtitleUrl = (value) => {
         if (isDisneyPlusPage) {
             return true;
@@ -466,7 +483,12 @@
         if (body) {
             extractSubtitleUrlsFromText(body, sourceUrl, candidates);
             try {
-                extractSubtitleUrlsFromJson(JSON.parse(body), candidates, sourceUrl);
+                // Tubi's related-title and catalogue responses can contain subtitle
+                // URLs for dozens of other episodes. Only its exact content response
+                // is authoritative for the episode in the current page URL.
+                if (!isTubiPage || isCurrentTubiContentResponse(sourceUrl)) {
+                    extractSubtitleUrlsFromJson(JSON.parse(body), candidates, sourceUrl);
+                }
             } catch {
                 // Non-JSON responses are handled by the playlist/text parsers above.
             }

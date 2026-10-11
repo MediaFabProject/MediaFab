@@ -67,6 +67,21 @@ test('Netflix normal mode uses the requested NF detected label', () => {
     assert.match(panelScript, /data-uia="video-title"/);
 });
 
+test('HBO Max offers mutually exclusive browser capture and Unshackle routes in normal and Queue Mode', () => {
+    assert.match(panel, /id="hbo-max-normal-use-unshackle"/);
+    assert.match(panel, />Use Unshackle</);
+    assert.match(panel, /id="hbo-max-normal-backend-fields" hidden/);
+    assert.match(panel, /id="captured-media-card"/);
+    assert.match(panelScript, /\['wvd', 'remote', 'command-options', 'captured-media-card'\][\s\S]*?\.hidden = useUnshackle/);
+    assert.match(panelScript, /backendId: 'hbo-max'/);
+    assert.match(panelScript, /launch_external_single/);
+    assert.match(queue, /id="hbo-max-use-unshackle"/);
+    assert.match(queue, /id="hbo-max-backend-fields" hidden/);
+    assert.match(queueScript, /useHBOMaxBackend/);
+    assert.match(queueScript, /hbo-max-use-unshackle/);
+    assert.match(queueScript, /function renderCatalogue\(\) \{[\s\S]*?updateSettingsPresentation\(\);/);
+});
+
 test('BBC iPlayer uses its required getter in normal and Queue Mode while Paramount+ remains the last provider card', () => {
     assert.match(panel, /id="bbc-iplayer-normal-card"/);
     assert.match(panel, /BBC iPlayer Detected/);

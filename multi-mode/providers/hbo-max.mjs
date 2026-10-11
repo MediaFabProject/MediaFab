@@ -42,14 +42,50 @@ function mappedValues(data) {
     });
 }
 
-function contentRecord(data) {
-    return mappedValues(data)
+function contentRecord(data, expectedShowId = '') {
+    const values = mappedValues(data);
+    const records = values
         .filter((value) => value && typeof value === 'object'
             && cleanText(value.hbomaxId)
             && value.title && typeof value.title === 'object'
             && value.images && typeof value.images === 'object')
         .sort((left, right) => Number(Boolean(right.seasons)) - Number(Boolean(left.seasons))
-            || JSON.stringify(right).length - JSON.stringify(left).length)[0] || {};
+            || JSON.stringify(right).length - JSON.stringify(left).length);
+    const normalizedShowId = contentId(expectedShowId).toLowerCase();
+    const exactRecord = normalizedShowId
+        ? records.find((record) => contentId(record.hbomaxId).toLowerCase() === normalizedShowId)
+        : null;
+    if (exactRecord) return exactRecord;
+
+    // Some HBO Max title pages expose their provider-owned catalogue in split
+    // mapped records: TVSeries JSON-LD carries the show identity and a separate
+    // array carries the complete season guide. Recombine only an exact-ID pair.
+    if (normalizedShowId) {
+        const schema = values.find((value) => value && typeof value === 'object'
+            && !Array.isArray(value)
+            && cleanText(value['@type']).toLowerCase() === 'tvseries'
+            && contentId(value.url).toLowerCase() === normalizedShowId);
+        const seasons = values.find((value) => Array.isArray(value)
+            && value.some((season) => integer(season?.seasonNumber) > 0
+                && Array.isArray(season?.episodes)
+                && season.episodes.some((episode) => contentId(episode?.episodeUrl))));
+        if (schema && seasons) {
+            const rating = Array.isArray(schema.contentRating)
+                ? cleanText(schema.contentRating[0])
+                : cleanText(schema.contentRating);
+            return {
+                hbomaxId: normalizedShowId,
+                type: 'series',
+                title: { short: cleanText(schema.name), full: cleanText(schema.name) },
+                summary: { short: cleanText(schema.description), full: cleanText(schema.description) },
+                images: { 'default-wide': cleanText(schema.image) },
+                genres: Array.isArray(schema.genre) ? schema.genre : [schema.genre].filter(Boolean),
+                localizedRating: { classifier: rating },
+                seasons,
+            };
+        }
+    }
+    return records[0] || {};
 }
 
 async function requestPage(url) {
@@ -60,11 +96,6 @@ async function requestPage(url) {
     });
     if (!response.ok) throw new Error(`HBO Max catalogue request failed (${response.status}).`);
     return response.text();
-}
-
-function publicUrl(value) {
-    const parsed = value instanceof URL ? value : new URL(value);
-    return `https://www.hbomax.com${parsed.pathname}`;
 }
 
 function watchId(url) {
@@ -106,24 +137,41 @@ async function resolveWatchCatalogUrl(url) {
     return '';
 }
 
-async function completeSeriesRecord(record, sourceUrl) {
+async function completeSeriesRecord(record, showUrl) {
     const seasons = Array.isArray(record.seasons) ? record.seasons : [];
-    const expected = seasons.reduce((total, season) => total + integer(season?.numberOfEpisodes), 0);
-    const present = seasons.reduce((total, season) => total + (Array.isArray(season?.episodes) ? season.episodes.length : 0), 0);
-    const incomplete = seasons.some((season) => integer(season?.seasonNumber) > 0 && !season?.episodes?.length);
-    if (!seasons.length || (present >= expected && !incomplete)) return record;
-    const firstUrl = seasons.flatMap((season) => season?.episodes || [])
-        .map((episode) => cleanText(episode?.episodeUrl)).find(Boolean);
-    if (!firstUrl) return record;
-    try {
-        const richer = contentRecord(extractNextData(await requestPage(new URL(firstUrl, sourceUrl).href)));
-        const richerCount = (richer.seasons || []).reduce(
-            (total, season) => total + (Array.isArray(season?.episodes) ? season.episodes.length : 0), 0,
-        );
-        return richerCount > present ? { ...record, ...richer } : record;
-    } catch {
-        return record;
-    }
+    const advertised = seasons.filter((season) => integer(season?.seasonNumber) > 0);
+    const missing = advertised.filter((season) => !Array.isArray(season?.episodes) || !season.episodes.length);
+    if (!missing.length) return record;
+
+    const loaded = await Promise.all(missing.map(async (season) => {
+        const number = integer(season?.seasonNumber);
+        const slug = cleanText(season?.seasonNumberSlug);
+        if (!slug) {
+            throw new Error(`HBO Max advertised Season ${number}, but did not expose its season selector link.`);
+        }
+        const seasonUrl = `${showUrl}/${encodeURIComponent(slug)}`;
+        const data = extractNextData(await requestPage(seasonUrl));
+        const selectedNumber = integer(data?.props?.pageProps?.selectedSeasonNumber);
+        if (selectedNumber && selectedNumber !== number) {
+            throw new Error(`HBO Max returned Season ${selectedNumber} while loading Season ${number}.`);
+        }
+        const seasonRecord = contentRecord(data, record?.hbomaxId);
+        if (contentId(seasonRecord?.hbomaxId).toLowerCase() !== contentId(record?.hbomaxId).toLowerCase()) {
+            throw new Error(`HBO Max returned a different show while loading Season ${number}.`);
+        }
+        const matchingSeason = (Array.isArray(seasonRecord?.seasons) ? seasonRecord.seasons : [])
+            .find((candidate) => cleanText(candidate?.seasonId) === cleanText(season?.seasonId))
+            || (seasonRecord?.seasons || []).find((candidate) => integer(candidate?.seasonNumber) === number);
+        if (!matchingSeason || !Array.isArray(matchingSeason.episodes) || !matchingSeason.episodes.length) {
+            throw new Error(`HBO Max did not return the advertised episodes for Season ${number}.`);
+        }
+        return { ...season, ...matchingSeason };
+    }));
+    const byNumber = new Map(loaded.map((season) => [integer(season?.seasonNumber), season]));
+    return {
+        ...record,
+        seasons: seasons.map((season) => byNumber.get(integer(season?.seasonNumber)) || season),
+    };
 }
 
 function episodeRecord(episode, seasonNumber, showUrl) {
@@ -171,8 +219,9 @@ export async function discoverHBOMaxCatalog(url) {
     if (!/^\/show\/[0-9a-f-]{36}(?:\/|$)/i.test(url.pathname)) {
         throw new Error('Enter an HBO Max /show/ link so Queue Mode can load the complete episode guide.');
     }
-    const showUrl = publicUrl(url).replace(/\/+$/, '');
-    let record = contentRecord(extractNextData(await requestPage(showUrl)));
+    const showId = url.pathname.match(/^\/show\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase() || '';
+    const showUrl = `https://www.hbomax.com/show/${showId}`;
+    let record = contentRecord(extractNextData(await requestPage(showUrl)), showId);
     if (!record || !titleValue(record)) throw new Error('HBO Max did not identify this public show catalogue.');
     record = await completeSeriesRecord(record, showUrl);
     const seasons = (Array.isArray(record.seasons) ? record.seasons : [])
@@ -259,8 +308,13 @@ export const hboMaxAdapter = {
                         if (!video) return { activated: false };
                         if (!video.paused) return { activated: true, action: 'exact-player-playing-frame' };
                         try {
-                            await video.play();
-                            return { activated: true, action: 'exact-player-video-play-frame' };
+                            // Muted autoplay can start the exact Queue worker
+                            // without a page gesture. Do not await play(): the
+                            // intercepted license request may leave it pending.
+                            video.muted = true;
+                            const playAttempt = video.play();
+                            playAttempt?.catch?.(() => {});
+                            return { activated: true, action: 'exact-player-muted-play-requested-frame' };
                         } catch {
                             return { activated: false };
                         }

@@ -69,6 +69,31 @@ function isCrunchyrollPage(value) {
     }
 }
 
+function isTubiPage(value) {
+    try {
+        return /(^|\.)tubitv\.com$/i.test(new URL(value).hostname);
+    } catch {
+        return false;
+    }
+}
+
+export function useTubiCompatibleHlsVideoSelector(additionalArgs, useSingleQuotes = false) {
+    const argumentsText = String(additionalArgs || '');
+    const width = argumentsText.match(/\bres=(?:["']?)(3840|1920|1280)\*/i)?.[1] || '';
+    const allowedHeights = {
+        3840: ['2160', '1440', '1080', '720', '576', '540', '480', '360', '240'],
+        1920: ['1080', '720', '576', '540', '480', '360', '240'],
+        1280: ['720', '576', '540', '480', '360', '240'],
+    }[width];
+    if (!allowedHeights) return argumentsText.trim();
+    const rewritten = removeIncompatibleHlsVideoSelector(argumentsText);
+    const selector = quoteCommandValue(
+        `res=^[0-9]+x(${allowedHeights.join('|')})$:for=best`,
+        useSingleQuotes,
+    );
+    return `${rewritten} -sv ${selector}`.trim();
+}
+
 function isHlsManifest(metadata) {
     return /^HLS_/i.test(String(metadata?.type || ''))
         || /\.m3u8(?:[?#]|$)/i.test(String(metadata?.url || ''));
@@ -105,7 +130,19 @@ function maxRequestedAudioLanguage(argumentsText) {
         /(?:^|\s)(?:-sa|--select-audio)(?:\s+|=)(?:"([^"]*)"|'([^']*)'|(\S+))/i,
     );
     const value = selector ? (selector[1] || selector[2] || selector[3] || '') : '';
-    return value.match(/(?:^|:)lang=([a-z]{2,3}(?:-[a-z0-9]+)?)/i)?.[1]?.toLowerCase() || '';
+    return value.match(/(?:^|:)lang=\^?([a-z]{2,3}(?:-[a-z0-9]+)?)/i)?.[1]?.toLowerCase() || '';
+}
+
+const maxAudioLanguageAliases = {
+    deu: 'de', eng: 'en', fra: 'fr', fre: 'fr', ger: 'de', ita: 'it', jpn: 'ja',
+    kor: 'ko', nld: 'nl', por: 'pt', spa: 'es', zho: 'zh', chi: 'zh',
+};
+
+function normalizeMaxAudioLanguage(value) {
+    const normalized = String(value || '').trim().replace(/_/g, '-').toLowerCase();
+    if (!/^[a-z]{2,3}(?:-[a-z0-9]+)*$/.test(normalized)) return '';
+    const [primary, ...subtags] = normalized.split('-');
+    return [maxAudioLanguageAliases[primary] || primary, ...subtags].join('-');
 }
 
 export function createMaxTrackArguments(metadata, keyString, additionalArguments, useSingleQuotes = false) {
@@ -135,20 +172,24 @@ export function createMaxTrackArguments(metadata, keyString, additionalArguments
     }
 
     const audioDisabled = /(?:^|\s)(?:-da|--drop-audio)(?:\s+|=)(?:["']?all["']?)(?=\s|$)/i.test(additionalArguments);
-    const requestedLanguage = maxRequestedAudioLanguage(additionalArguments);
+    const requestedLanguage = normalizeMaxAudioLanguage(maxRequestedAudioLanguage(additionalArguments));
     let audioTracks = (metadata.maxAudioTracks || []).filter((track) =>
         !track.descriptive && keys.has(normalizedKeyId(track.keyId))
     );
     if (requestedLanguage) {
         const matchingLanguage = audioTracks.filter((track) =>
-            String(track.language || '').toLowerCase().startsWith(requestedLanguage)
+            normalizeMaxAudioLanguage(track.language) === requestedLanguage
+            || normalizeMaxAudioLanguage(track.language).startsWith(`${requestedLanguage}-`)
         );
-        if (matchingLanguage.length > 0) {
-            audioTracks = matchingLanguage;
+        if (matchingLanguage.length === 0) {
+            return {
+                arguments: additionalArguments,
+                error: `Max did not provide a keyed normal ${requestedLanguage} audio track for the protected programme.`,
+            };
         }
+        audioTracks = matchingLanguage;
     }
-    const audioTrack = audioTracks[0];
-    if (!audioDisabled && !audioTrack) {
+    if (!audioDisabled && audioTracks.length === 0) {
         return {
             arguments: additionalArguments,
             error: 'Max did not provide a keyed normal audio track for the protected programme.',
@@ -164,9 +205,10 @@ export function createMaxTrackArguments(metadata, keyString, additionalArguments
     if (audioDisabled) {
         rewritten = `${rewritten} -da all`;
     } else {
-        const ids = audioTrack.representationIds
+        const ids = audioTracks.flatMap((track) => track.representationIds)
             .map((id) => String(id).replace(/[^a-z0-9_-]/gi, ''))
-            .filter(Boolean);
+            .filter(Boolean)
+            .filter((id, index, values) => values.indexOf(id) === index);
         const audioSelector = `period=${periodPattern}:id=^(${ids.join('|')})$:for=best`;
         rewritten = `${rewritten} -sa ${quoteCommandValue(audioSelector, useSingleQuotes)}`;
     }
@@ -582,9 +624,14 @@ export function buildNormalMediaCommand({
     const headerString = formatHeaders(metadata.headers, '-H', quoteChar, safeQuoteChar);
     const useBestAvailableHlsVideo = metadata.isHlsPlaylistFallback
         || (isDisneyPlusPage(metadata.pageUrl) && isHlsManifest(metadata));
-    let commandArgs = useBestAvailableHlsVideo
-        ? useBestAvailableHlsVideoSelector(additionalArguments)
-        : additionalArguments;
+    let commandArgs;
+    if (useBestAvailableHlsVideo) {
+        commandArgs = useBestAvailableHlsVideoSelector(additionalArguments);
+    } else if (isTubiPage(metadata.pageUrl) && isHlsManifest(metadata)) {
+        commandArgs = useTubiCompatibleHlsVideoSelector(additionalArguments, useSingleQuotes);
+    } else {
+        commandArgs = additionalArguments;
+    }
     const maxTrackSelection = createMaxTrackArguments(metadata, keyString, commandArgs, useSingleQuotes);
     if (maxTrackSelection.error) {
         return `MediaFab command unavailable: ${maxTrackSelection.error}`;

@@ -28,6 +28,11 @@ import {
     normalizeNetflixSettings,
 } from './netflix-settings.mjs';
 import {
+    buildHBOMaxArguments,
+    mountHBOMaxSettings,
+    normalizeHBOMaxSettings,
+} from './hbo-max-settings.mjs';
+import {
     mountBBCIPlayerSettings,
     normalizeBBCIPlayerSettings,
 } from './bbc-iplayer-settings.mjs';
@@ -48,6 +53,8 @@ const elements = Object.fromEntries([
     'standard-media-options-card', 'netflix-options-card', 'netflix-settings-fields',
     'netflix-argument-preview', 'paramountplus-options-card', 'paramountplus-settings-fields',
     'paramountplus-argument-preview', 'metadata-detail-link-fields', 'paramountplus-metadata-link-note',
+    'hbo-max-options-card', 'hbo-max-use-unshackle', 'hbo-max-browser-route-note',
+    'hbo-max-backend-fields', 'hbo-max-settings-fields', 'hbo-max-argument-preview',
     'bbc-iplayer-options-card', 'bbc-iplayer-settings-fields', 'metadata-card',
 ].map((id) => [id, document.getElementById(id)]));
 
@@ -108,6 +115,7 @@ async function loadSettings() {
     const stored = await chrome.storage.local.get([MULTI_MODE_STORAGE_KEY]);
     const paramountplus = await SettingsManager.getParamountPlusSettings();
     const netflix = await SettingsManager.getNetflixSettings();
+    const hboMax = await SettingsManager.getHBOMaxSettings();
     const bbciplayer = await SettingsManager.getBBCIPlayerSettings();
     const getter = await SettingsManager.getSelectedMetadataGetter();
     const metadata = await getSharedMetadataConfig(getter);
@@ -118,6 +126,7 @@ async function loadSettings() {
         companion: companionConfig,
         paramountplus,
         netflix,
+        hboMax,
         bbciplayer,
     }, getter, metadata);
 }
@@ -134,6 +143,7 @@ async function saveSettings({ syncMetadata = false, syncCompanion = false } = {}
     await chrome.storage.local.set({ [MULTI_MODE_STORAGE_KEY]: settings });
     await SettingsManager.saveParamountPlusSettings(settings.paramountplus);
     await SettingsManager.saveNetflixSettings(settings.netflix);
+    await SettingsManager.saveHBOMaxSettings(settings.hboMax);
     await SettingsManager.saveBBCIPlayerSettings(settings.bbciplayer);
     if (syncMetadata) {
         await saveSharedMetadataConfig();
@@ -192,14 +202,20 @@ function writeSettingsToForm() {
     elements['metadata-project-folder'].value = settings.metadata.projectFolder;
     elements['mediafab-companion-project-folder'].value = settings.companion.projectFolder;
     elements['close-terminal-on-complete'].checked = settings.companion.closeTerminalOnComplete;
+    elements['hbo-max-use-unshackle'].checked = settings.hboMax.useUnshackle;
     updateSettingsPresentation();
 }
 
 function updateSettingsPresentation() {
     const isParamountPlus = catalog?.provider === 'paramountplus';
     const isNetflix = catalog?.provider === 'netflix';
+    const isHBOMax = catalog?.provider === 'max';
+    const useHBOMaxBackend = isHBOMax && settings.hboMax.useUnshackle;
     const isBBCIPlayer = catalog?.provider === 'bbciplayer';
-    elements['standard-media-options-card'].hidden = isParamountPlus || isNetflix || isBBCIPlayer;
+    elements['standard-media-options-card'].hidden = isParamountPlus || isNetflix || isBBCIPlayer || useHBOMaxBackend;
+    elements['hbo-max-options-card'].hidden = !isHBOMax;
+    elements['hbo-max-browser-route-note'].hidden = useHBOMaxBackend;
+    elements['hbo-max-backend-fields'].hidden = !useHBOMaxBackend;
     elements['netflix-options-card'].hidden = !isNetflix;
     elements['paramountplus-options-card'].hidden = !isParamountPlus;
     elements['bbc-iplayer-options-card'].hidden = !isBBCIPlayer;
@@ -212,6 +228,7 @@ function updateSettingsPresentation() {
         'NF',
         ...buildNetflixServiceArguments(settings.netflix),
     ].join(' ');
+    elements['hbo-max-argument-preview'].textContent = buildHBOMaxArguments(settings.hboMax).join(' ');
     elements['argument-preview'].textContent = formatDownloaderArgumentPreview(settings);
     const isLPMAEG = settings.metadata.getter === 'lpmaeg';
     elements['metadata-description'].textContent = isLPMAEG
@@ -870,6 +887,10 @@ function renderSeriesOverview() {
 }
 
 function renderCatalogue() {
+    // Provider-specific cards depend on the catalogue that was just loaded.
+    // Refresh them here so adapters that do not also rewrite metadata settings
+    // (including HBO Max) still reveal their route controls immediately.
+    updateSettingsPresentation();
     elements.catalogue.replaceChildren();
     const seasons = catalog?.seasons || [];
     const episodes = seasons.flatMap((season) => season.episodes || []);
@@ -1103,8 +1124,9 @@ async function startSelected() {
         );
         return;
     }
-    if (['paramountplus', 'netflix'].includes(catalog?.provider) && settings.metadata.enabled && settings.metadata.getter !== 'mme') {
-        setStatus(elements['load-status'], `${catalog.provider === 'netflix' ? 'Netflix' : 'Paramount+'} metadata handoff requires Media Metadata and Extras Getter.`, 'warning');
+    if (jobs.some((job) => job.executionMode === 'external-backend') && settings.metadata.enabled && settings.metadata.getter !== 'mme') {
+        const providerName = catalog.provider === 'netflix' ? 'Netflix' : catalog.provider === 'max' ? 'HBO Max' : 'Paramount+';
+        setStatus(elements['load-status'], `${providerName} external-backend metadata handoff requires Media Metadata and Extras Getter.`, 'warning');
         return;
     }
     const companionError = companionConfigurationError();
@@ -1199,24 +1221,38 @@ async function handleCaptureReady(message) {
     }
     let maxSparkleClaimIdentity = '';
     if (firstMaxSparkledCommand) {
+        // Take the local launch lock before asking the background for the
+        // cross-page claim. Multiple ready/stage/poll callbacks can arrive in
+        // the same tick for one Max capture.
+        activeCapture.launchStarted = true;
         maxSparkleClaimIdentity = `${message.capture.pssh || ''}\n${message.capture.manifest.url}`;
-        const claim = await chrome.runtime.sendMessage({
-            type: 'MULTI_MODE_CLAIM_MAX_SPARKLE',
-            identity: maxSparkleClaimIdentity,
-            navigationId: message.navigationId,
-        });
+        let claim;
+        try {
+            claim = await chrome.runtime.sendMessage({
+                type: 'MULTI_MODE_CLAIM_MAX_SPARKLE',
+                identity: maxSparkleClaimIdentity,
+                episodeUrl: job.playbackUrl,
+                navigationId: message.navigationId,
+            });
+        } catch {
+            activeCapture.launchStarted = false;
+            return;
+        }
         if (!claim?.claimed
             || !activeCapture
             || activeCapture.jobId !== message.jobId
-            || activeCapture.navigationId !== message.navigationId
-            || activeCapture.launchStarted) {
+            || activeCapture.navigationId !== message.navigationId) {
+            if (activeCapture?.navigationId === message.navigationId) {
+                activeCapture.launchStarted = false;
+            }
             return;
         }
+    } else {
+        activeCapture.launchStarted = true;
     }
     // The first complete sparkled Max capture owns this navigation. Lock it
     // before any await so a stage event, ready event, and background poll can
     // never race each other or leave the command displayed but undispatched.
-    activeCapture.launchStarted = true;
     if (captureTimeout) {
         clearTimeout(captureTimeout);
         captureTimeout = null;
@@ -1248,6 +1284,7 @@ async function handleCaptureReady(message) {
             await chrome.runtime.sendMessage({
                 type: 'MULTI_MODE_RELEASE_MAX_SPARKLE',
                 identity: maxSparkleClaimIdentity,
+                episodeUrl: job.playbackUrl,
                 navigationId: message.navigationId,
             }).catch(() => {});
         }
@@ -1519,6 +1556,19 @@ async function initialize() {
     });
     mountNetflixSettings(elements['netflix-settings-fields'], settings.netflix, async (next) => {
         settings.netflix = normalizeNetflixSettings(next);
+        updateSettingsPresentation();
+        await saveSettings();
+    });
+    mountHBOMaxSettings(elements['hbo-max-settings-fields'], settings.hboMax, async (next) => {
+        settings.hboMax = normalizeHBOMaxSettings({ ...next, useUnshackle: settings.hboMax.useUnshackle });
+        updateSettingsPresentation();
+        await saveSettings();
+    }, { hiddenKeys: ['wanted', 'latestEpisode'] });
+    elements['hbo-max-use-unshackle'].addEventListener('change', async () => {
+        settings.hboMax = normalizeHBOMaxSettings({
+            ...settings.hboMax,
+            useUnshackle: elements['hbo-max-use-unshackle'].checked,
+        });
         updateSettingsPresentation();
         await saveSettings();
     });

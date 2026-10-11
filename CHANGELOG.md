@@ -13,6 +13,16 @@ before it is committed.
 
 ### Added
 
+- Add Tubi Queue Mode catalogue discovery from a series, movie, or exact
+  episode link through Tubi's public anonymous catalogue flow. Use the complete
+  provider-confirmed series index, retain exact episode IDs and playing-page
+  links, exclude unavailable episodes, and reuse the normal Tubi
+  browser-capture command and subtitle workflow without opening a provider page
+  during catalogue discovery.
+- Add an HBO Max-only **Use Unshackle** toggle to the individual workflow and
+  Queue Mode. Keep the existing browser-capture route as the default, replace
+  its visible controls with structured backend options only when selected, and
+  preserve Queue episode selection as an exact Unshackle `--wanted` request.
 - Add Netflix individual and Queue Mode through the locally configured
   external backend. Use Netflix's public embedded catalogue for exact season,
   episode, and title identities, keep partial series catalogues fail-closed,
@@ -250,6 +260,12 @@ before it is committed.
 
 ### Fixed
 
+- Read Netflix's current CLCS title graph when its legacy embedded GraphQL
+  container is empty, so exact `/watch/...` links still resolve their
+  provider-confirmed parent series and complete signed-in Queue catalogue.
+- Accept HBO Max custom title pages that split their exact show identity and
+  season guide across separate public mapped-data records, without changing
+  the established playback or backend download routes.
 - Allow a user-clicked individual-mode Companion launch for up to five minutes
   after capture while requiring the explicit MediaFab Run action. Queue Mode
   keeps its stricter five-second automatic-capture requirement.

@@ -78,6 +78,37 @@ test('Max command selection requires keyed programme video and excludes descript
     assert.match(missingVideo.error, /no key for any programme video tier/i);
 });
 
+test('Max honors the caret-prefixed Queue audio language and never falls back to German', () => {
+    const inspected = inspectMaxDashManifest(fixture);
+    inspected.maxAudioTracks.unshift({
+        keyId: '010059aeffe3f14953c50edbe560719f',
+        language: 'de-DE',
+        representationIds: ['german-first'],
+        descriptive: false,
+    });
+    inspected.maxAudioTracks.push({
+        keyId: '010059aeffe3f14953c50edbe560719f',
+        language: 'eng-GB',
+        representationIds: ['english-gb'],
+        descriptive: false,
+    });
+    const selected = createMaxTrackArguments(
+        { pageUrl: 'https://play.hbomax.com/video/example', ...inspected },
+        '--key 010059aeffe3f14953c50edbe560719f:audio --key 010121e8ae9c8a85967d26fa72a06758:video',
+        "-M format=mkv -sv 'res=1920*:for=best' -sa 'lang=^en(-.*)?$:for=best' -ds all",
+    );
+    assert.equal(selected.error, '');
+    assert.match(selected.arguments, /a2\|english-gb/);
+    assert.doesNotMatch(selected.arguments, /german-first/);
+
+    const unavailable = createMaxTrackArguments(
+        { pageUrl: 'https://play.hbomax.com/video/example', ...inspected },
+        '--key 010059aeffe3f14953c50edbe560719f:audio --key 010121e8ae9c8a85967d26fa72a06758:video',
+        "-sv best -sa 'lang=^ja(-.*)?$:for=best'",
+    );
+    assert.match(unavailable.error, /did not provide a keyed normal ja audio track/i);
+});
+
 test('Max uses MP4Decrypt because Shaka rejects valid Max audio with repeated MP4 metadata', () => {
     const inspected = inspectMaxDashManifest(fixture);
     const command = buildNormalMediaCommand({

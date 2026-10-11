@@ -115,10 +115,16 @@ async function activateExactMaxQueuePlayer(targetUrl) {
         return { activated: true, action: 'exact-player-playing' };
     }
     try {
-        await control.video.play();
-        return { activated: true, action: 'exact-player-video-play' };
+        // A fresh Queue worker has no page-level user gesture, so unmuted
+        // play() can be rejected before Max creates its EME request. Queue
+        // needs only to start this exact episode far enough for capture.
+        // Successful interception can leave play() pending, so do not await it.
+        control.video.muted = true;
+        const playAttempt = control.video.play();
+        playAttempt?.catch?.(() => {});
+        return { activated: true, action: 'exact-player-muted-play-requested' };
     } catch {
-        // Keep polling the exact routed player. Do not click a generic Max
+        // Keep polling the exact routed player. Never click a generic Max
         // play/resume button because it can select a trailer or another item.
         return { activated: false, requiresUser: false };
     }
@@ -131,6 +137,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         disneyplus: /(^|\.)disneyplus\.com$/i,
         max: /(^|\.)(?:hbomax\.com|max\.com)$/i,
         'pbs-kids': /(^|\.)pbskids\.org$/i,
+        tubi: /(^|\.)tubitv\.com$/i,
     };
     const expectedHost = playbackHosts[message?.provider];
     if (message?.type !== 'MULTI_MODE_ACTIVATE_PLAYBACK' || !expectedHost) {

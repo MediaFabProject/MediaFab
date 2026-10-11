@@ -92,6 +92,7 @@ let maxEpisodeMetadataLinks = new Map();
 let maxEpisodeIdentities = new Map();
 let disneyMetadataLinks = new Map();
 let maxQueueSparkleLaunchClaims = new Map();
+const maxQueueSparkleClaimTtlMs = 2 * 60 * 1000;
 const multiModeCaptures = new MultiModeCaptureOwnership();
 const multiModePublicTimers = new Map();
 const multiModeProtectedTimers = new Map();
@@ -1692,22 +1693,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
             case "MULTI_MODE_CLAIM_MAX_SPARKLE": {
                 const identity = String(message.identity || '');
-                if (!identity || maxQueueSparkleLaunchClaims.has(identity)) {
+                const episodeUrl = String(message.episodeUrl || '');
+                const claimKey = `${episodeUrl}\n${identity}`;
+                const now = Date.now();
+                for (const [key, claim] of maxQueueSparkleLaunchClaims) {
+                    if (now - Number(claim?.claimedAtMs || 0) >= maxQueueSparkleClaimTtlMs) {
+                        maxQueueSparkleLaunchClaims.delete(key);
+                    }
+                }
+                if (!identity || !episodeUrl || maxQueueSparkleLaunchClaims.has(claimKey)) {
                     sendResponse({ claimed: false });
                     break;
                 }
-                maxQueueSparkleLaunchClaims.set(identity, {
+                maxQueueSparkleLaunchClaims.set(claimKey, {
                     navigationId: String(message.navigationId || ''),
-                    claimedAtMs: Date.now(),
+                    claimedAtMs: now,
                 });
                 sendResponse({ claimed: true });
                 break;
             }
             case "MULTI_MODE_RELEASE_MAX_SPARKLE": {
                 const identity = String(message.identity || '');
-                const claim = maxQueueSparkleLaunchClaims.get(identity);
+                const episodeUrl = String(message.episodeUrl || '');
+                const claimKey = `${episodeUrl}\n${identity}`;
+                const claim = maxQueueSparkleLaunchClaims.get(claimKey);
                 if (claim?.navigationId === String(message.navigationId || '')) {
-                    maxQueueSparkleLaunchClaims.delete(identity);
+                    maxQueueSparkleLaunchClaims.delete(claimKey);
                 }
                 sendResponse({ ok: true });
                 break;

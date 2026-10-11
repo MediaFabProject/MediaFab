@@ -15,6 +15,11 @@ import {
     normalizeNetflixSettings,
 } from './netflix-settings.mjs';
 import {
+    DEFAULT_HBO_MAX_SETTINGS,
+    buildHBOMaxArguments,
+    normalizeHBOMaxSettings,
+} from './hbo-max-settings.mjs';
+import {
     DEFAULT_BBC_IPLAYER_SETTINGS,
     buildBBCIPlayerCommand,
     normalizeBBCIPlayerSettings,
@@ -37,6 +42,7 @@ export const DEFAULT_MULTI_MODE_SETTINGS = Object.freeze({
     additionalArguments: '',
     paramountplus: DEFAULT_PARAMOUNTPLUS_SETTINGS,
     netflix: DEFAULT_NETFLIX_SETTINGS,
+    hboMax: DEFAULT_HBO_MAX_SETTINGS,
     bbciplayer: DEFAULT_BBC_IPLAYER_SETTINGS,
     metadata: {
         enabled: false,
@@ -79,6 +85,7 @@ export function normalizeMultiModeSettings(value = {}) {
         onlyPreferredSubtitleLanguage: legacyEnglishOnly || value.onlyPreferredSubtitleLanguage !== false,
         paramountplus: normalizeParamountPlusSettings(value.paramountplus),
         netflix: normalizeNetflixSettings(value.netflix),
+        hboMax: normalizeHBOMaxSettings(value.hboMax),
         bbciplayer: normalizeBBCIPlayerSettings(value.bbciplayer),
         metadata: {
             ...DEFAULT_MULTI_MODE_SETTINGS.metadata,
@@ -425,7 +432,9 @@ export function getSelectionState(episodes = []) {
 export function buildBatchJobs(catalog, settings) {
     const normalized = normalizeMultiModeSettings(settings);
     const selectedEpisodes = getSelectedEpisodes(catalog);
-    if (['paramountplus', 'netflix'].includes(catalog?.provider) && catalog?.mediaKind === 'series' && catalog?.externalBackend) {
+    const hboMaxExternal = catalog?.provider === 'max' && normalized.hboMax.useUnshackle;
+    if (((['paramountplus', 'netflix'].includes(catalog?.provider) && catalog?.externalBackend) || hboMaxExternal)
+        && catalog?.mediaKind === 'series') {
         if (selectedEpisodes.length === 0) return [];
         const totalEpisodes = (catalog.seasons || []).reduce(
             (total, season) => total + (season.episodes || []).length,
@@ -437,7 +446,12 @@ export function buildBatchJobs(catalog, settings) {
                 `S${String(episode.seasonNumber).padStart(2, '0')}E${String(episode.episodeNumber).padStart(2, '0')}`
             ).join(',');
         const provider = catalog.provider;
-        const providerSettings = provider === 'netflix' ? normalized.netflix : normalized.paramountplus;
+        const providerSettings = provider === 'netflix'
+            ? normalized.netflix
+            : provider === 'max'
+                ? normalized.hboMax
+                : normalized.paramountplus;
+        const backendId = provider === 'max' ? 'hbo-max' : provider;
         return [{
             id: `${Date.now()}-0-${provider}-series`,
             provider,
@@ -451,10 +465,12 @@ export function buildBatchJobs(catalog, settings) {
             detailUrl: catalog.sourceUrl,
             sourceUrl: catalog.sourceUrl,
             executionMode: 'external-backend',
-            backendId: provider,
+            backendId,
             backendArguments: provider === 'netflix'
                 ? buildNetflixArguments({ ...providerSettings, wanted })
-                : buildParamountPlusArguments({ ...providerSettings, wanted }),
+                : provider === 'max'
+                    ? buildHBOMaxArguments({ ...providerSettings, wanted })
+                    : buildParamountPlusArguments({ ...providerSettings, wanted }),
             backendServiceArguments: provider === 'netflix'
                 ? buildNetflixServiceArguments(providerSettings)
                 : [],
@@ -489,9 +505,11 @@ export function buildBatchJobs(catalog, settings) {
             detailUrl: episode.detailUrl || normalized.metadata.detailLink || episode.playbackUrl,
             detailLinkIsOverride: episode.detailLinkIsOverride === true,
             sourceUrl: episode.sourceUrl || episode.playbackUrl,
-            executionMode: episode.executionMode || 'browser-capture',
-            backendId: episode.backendId || '',
-            backendArguments: episode.executionMode === 'external-backend'
+            executionMode: hboMaxExternal ? 'external-backend' : (episode.executionMode || 'browser-capture'),
+            backendId: hboMaxExternal ? 'hbo-max' : (episode.backendId || ''),
+            backendArguments: hboMaxExternal
+                ? buildHBOMaxArguments(normalized.hboMax)
+                : episode.executionMode === 'external-backend'
                 ? episode.backendId === 'netflix'
                     ? buildNetflixArguments(normalized.netflix)
                     : buildParamountPlusArguments(normalized.paramountplus)

@@ -90,8 +90,8 @@ Since the original fork, MediaFab has added:
   links, season and episode selection, one-at-a-time fresh browser capture, and
   reuse of the normal command builder rather than a separate approximation.
   Queue Mode catalogue loading currently works for Amazon Prime
-  Video, BBC iPlayer, Crunchyroll, Disney+, HBO Max, Netflix, Paramount+, and
-  PBS KIDS.
+  Video, BBC iPlayer, Crunchyroll, Disney+, HBO Max, Netflix, Paramount+, PBS
+  KIDS, and Tubi.
   BBC iPlayer selections run through the separately installed iPlayer Media
   and Extras Getter. HBO Max catalogue jobs preserve exact episode UUIDs and
   player routes, wait through the opening bumper, and dispatch the first
@@ -128,17 +128,20 @@ media to one of the user's local metadata tools.
 The extension provides two related workflows:
 
 - **Normal workflow** — capture and handle the media playing in the current tab,
-  run an open BBC iPlayer episode through iPlayer Media and Extras Getter, or
-  run the open Netflix or Paramount+ title through its configured local backend
-  without playback capture.
+  run an open BBC iPlayer episode through iPlayer Media and Extras Getter, run
+  the open Netflix or Paramount+ title through its configured local backend,
+  or switch a detected HBO Max page from browser capture to its configured
+  Unshackle backend.
 - **Queue Mode** — select discovered episodes or enter playing-page links
   manually, then process them sequentially through a dedicated browser tab and
   MediaFab Companion.
 
 Browser-capture jobs in both workflows use the same normal command builder.
 Netflix and Paramount+ use the same structured external-backend job and
-settings model in normal and Queue Mode instead of an N_m3u8DL-RE command. BBC
-iPlayer uses the
+settings model in normal and Queue Mode instead of an N_m3u8DL-RE command. HBO
+Max offers a **Use Unshackle** toggle in both workflows; when enabled, its
+backend settings replace the browser-capture settings instead of displaying
+both routes together. BBC iPlayer uses the
 same MediaFab destination, picker, live queue, and Companion handoff while its
 clear-stream download, subtitles, metadata, artwork, and organization remain
 owned by iPlayer Media and Extras Getter.
@@ -212,8 +215,9 @@ The popup's **Queue** button opens the full **Queue Mode** page.
 
 - **Load a Series from a Link Mode** supports season and episode
   discovery from a single supported series or episode link. Amazon Prime Video,
-  BBC iPlayer, Crunchyroll, Disney+, HBO Max, Netflix, Paramount+, and PBS KIDS
-  are compatible with Queue Mode. A separate public detail link is not needed when using this mode.
+  BBC iPlayer, Crunchyroll, Disney+, HBO Max, Netflix, Paramount+, PBS KIDS,
+  and Tubi are compatible with Queue Mode.
+  A separate public detail link is not needed when using this mode.
 - **Manual Queue Creation Mode** accepts any number of playing-page links for
   providers that do not yet have catalogue support. Every item has
   its own optional detail-link field. Keep items from the same series together;
@@ -248,6 +252,12 @@ dispatches it immediately, and waits for the command's real exit status before
 advancing. External-backend jobs do not open that tab or wait for browser
 playback; the Companion launches their structured local argv directly and
 still waits for the real exit status before advancing.
+
+Tubi Queue Mode uses Tubi's public anonymous catalogue flow to load the
+provider-confirmed series index and every advertised season directly from the
+pasted link. It excludes unavailable episodes and preserves every exact Tubi
+episode ID and playing-page link without opening a playback page or requiring
+an existing Tubi browser session.
 
 HBO Max Queue Mode resolves and preserves each exact episode player route,
 waits through the opening bumper, and consumes the same first complete
@@ -313,7 +323,8 @@ The Companion:
 ### Local External Backends
 
 Netflix and Paramount+ normal and Queue modes require external backends
-configured only on the local machine. MediaFab sends the Companion a backend identifier, the
+configured only on the local machine. HBO Max can optionally use the same
+model through its **Use Unshackle** toggle. MediaFab sends the Companion a backend identifier, the
 public source URL, selected destination, and validated public media choices;
 it never stores or sends a backend command, credential, private service
 address, device file, or proxy setting.
@@ -351,9 +362,11 @@ expands provider-specific options after that identifier. For example:
 }
 ```
 
-Add any account, remote-service, device, region, or proxy options required by
+Add any account, cookie, remote-service, device, region, or proxy options required by
 your own authorized setup only to that local file or the backend's own local
-configuration. The public integration is compatible with the public
+configuration. HBO Max authentication remains entirely in Unshackle and may
+use credentials or a provider-scoped cookie file; MediaFab stores neither.
+The public integration is compatible with the public
 [Unshackle](https://github.com/unshackle-dl/unshackle) command-line interface;
 it does not include provider code or access to any third-party service.
 
@@ -366,7 +379,7 @@ allowlist before the Companion adds it to the structured argv.
 Unshackle cover images are normally muxed into the MKV as attachments and its
 temporary image files are cleaned afterward. That is embedded cover art, not a
 separate poster or NFO set. When Media Metadata and Extras Getter is enabled, a
-private local post-script runs synchronously after each Netflix or Paramount+ file reaches
+private local post-script runs synchronously after each Netflix, Paramount+, or Unshackle-routed HBO Max file reaches
 its final path. It passes Media Metadata and Extras Getter the exact final file
 and the already loaded provider title URL before the backend
 advances. No separate detail link is required.

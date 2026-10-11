@@ -104,6 +104,20 @@
             <output id="argument-preview" class="code-preview"></output>
         </section>
 
+        <section class="card media-options-card" id="hbo-max-options-card" hidden>
+            <div class="section-heading">
+                <div><p class="eyebrow">HBO Max Detected</p><h2>Download Route</h2></div>
+                <label class="check-control"><input id="hbo-max-use-unshackle" type="checkbox"> Use Unshackle</label>
+            </div>
+            <p id="hbo-max-browser-route-note" class="section-description">Browser capture is selected. Queue Mode will use the same protected playback workflow as the popup.</p>
+            <div id="hbo-max-backend-fields" hidden>
+                <p class="section-description">These settings replace the browser-capture options with your locally configured Unshackle HBO Max backend. Account, cookie, proxy, CDM, and remote-service details stay outside MediaFab.</p>
+                <div id="hbo-max-settings-fields"></div>
+                <label for="hbo-max-argument-preview">Backend options</label>
+                <output id="hbo-max-argument-preview" class="code-preview"></output>
+            </div>
+        </section>
+
         <section class="card media-options-card" id="netflix-options-card" hidden>
             <div class="section-heading"><div><p class="eyebrow">External Backend</p><h2>Netflix Download Options</h2></div></div>
             <p class="section-description">These settings use your locally configured Unshackle Netflix backend. Account, proxy, CDM, and remote-service details remain only in MediaFab Companion.</p>

@@ -155,7 +155,7 @@ button.secondary:hover { background: var(--lavender-soft); border-color: var(--l
 .status-line.is-warning { color: var(--warning); background: var(--warning-soft); }
 .status-line.is-error { color: var(--danger); background: var(--danger-soft); }
 .code-preview { display: block; min-height: 40px; padding: 10px; overflow-wrap: anywhere; color: var(--code-text); background: var(--code-background); border-radius: 8px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
-#standard-media-options-card[hidden], #netflix-options-card[hidden], #paramountplus-options-card[hidden],
+#standard-media-options-card[hidden], #hbo-max-options-card[hidden], #hbo-max-backend-fields[hidden], #netflix-options-card[hidden], #paramountplus-options-card[hidden],
 #metadata-detail-link-fields[hidden], #paramountplus-metadata-link-note[hidden],
 .paramountplus-advanced-settings[hidden] { display: none !important; }
 

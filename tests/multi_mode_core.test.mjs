@@ -36,6 +36,7 @@ import { discoverHBOMaxCatalog, hboMaxAdapter } from '../multi-mode/providers/hb
 import { bbcIPlayerAdapter, discoverBBCIPlayerCatalog } from '../multi-mode/providers/bbc-iplayer.mjs';
 import { buildBBCIPlayerCommand } from '../multi-mode/bbc-iplayer-settings.mjs';
 import { discoverPBSKidsCatalog, pbsKidsAdapter } from '../multi-mode/providers/pbs-kids.mjs';
+import { buildTubiCatalog, tubiAdapter } from '../multi-mode/providers/tubi.mjs';
 import {
     getBroadwayHDDetailLink,
     getCrunchyrollDetailLink,
@@ -56,12 +57,18 @@ import {
     getNetflixPageTitle,
     isNetflixPage,
 } from '../multi-mode/netflix-settings.mjs';
+import {
+    buildHBOMaxArguments,
+    isHBOMaxPage,
+    normalizeHBOMaxSettings,
+} from '../multi-mode/hbo-max-settings.mjs';
 
 const contentScriptSource = readFileSync(new URL('../content_script.js', import.meta.url), 'utf8');
 const messageProxySource = readFileSync(new URL('../message_proxy.js', import.meta.url), 'utf8');
 const queuePageSource = readFileSync(new URL('../multi-mode/multi-mode.js', import.meta.url), 'utf8');
 const backgroundSource = readFileSync(new URL('../background.js', import.meta.url), 'utf8');
 const hboMaxAdapterSource = readFileSync(new URL('../multi-mode/providers/hbo-max.mjs', import.meta.url), 'utf8');
+const tubiAdapterSource = readFileSync(new URL('../multi-mode/providers/tubi.mjs', import.meta.url), 'utf8');
 
 test('defaults mirror the requested visible Queue Mode media preferences', () => {
     const settings = normalizeMultiModeSettings();
@@ -479,6 +486,143 @@ test('Disney+ HLS falls back to its best available video instead of selecting au
 
     assert.doesNotMatch(command, /res=1920/);
     assert.match(command, /-M format=mkv -sa best -sv best/);
+});
+
+test('Tubi HLS falls back to the best video at or below 1080 instead of selecting audio only', () => {
+    const command = buildNormalMediaCommand({
+        metadata: {
+            type: 'HLS_MASTER',
+            url: 'https://nc-fa.tubi.video/example/programme.m3u8?token=signed',
+            headers: {
+                Referer: 'https://tubitv.com/',
+                Origin: 'https://tubitv.com',
+            },
+            subtitles: [],
+            isPublicMedia: false,
+            pageUrl: 'https://tubitv.com/tv-shows/200310461/s01-e01-house-of-bloo-s-pt-1',
+        },
+        additionalArguments: '-M format=mkv -sv res="1920*":for=best -sa best',
+    });
+
+    assert.doesNotMatch(command, /res=["']?1920\*/);
+    assert.match(command, /-sv "res=\^\[0-9\]\+x\(1080\|720\|576\|540\|480\|360\|240\)\\\$:for=best"/);
+    assert.match(command, /-sa best/);
+});
+
+test('Tubi accepts JSON subtitles only from the exact current content response', () => {
+    assert.match(contentScriptSource, /const tubiContentId = isTubiPage/);
+    assert.match(contentScriptSource, /content-cdn\\\.production-public\\\.tubi\\\.io/);
+    assert.match(contentScriptSource, /parsed\.searchParams\.get\('content_id'\) === tubiContentId/);
+    assert.match(contentScriptSource, /!isTubiPage \|\| isCurrentTubiContentResponse\(sourceUrl\)/);
+});
+
+function tubiCatalogueFixture({ incomplete = false } = {}) {
+    const episode = (id, number, title, extra = {}) => ({
+        id: String(id),
+        series_id: '300019076',
+        type: 'e',
+        episode_number: number,
+        title: `S01:E${String(number).padStart(2, '0')} - ${title}`,
+        description: `${title} description`,
+        images: { thumbnail: `https://img.test/${id}-16x9.jpg` },
+        ...extra,
+    });
+    const seasonOne = [
+        episode(200310461, 1, "House of Bloo's (Pt. 1)"),
+        episode(200310462, 2, "House of Bloo's (Pt. 2)"),
+        episode(200310463, 3, 'Coming Soon', { availability_starts: 4_000_000_000 }),
+    ];
+    const seasonTwo = [episode(200310500, 1, 'A New Season')];
+    if (incomplete) seasonOne.splice(1, 1);
+    const seriesPayload = (season, details) => ({
+        id: '300019076', type: 's', title: "Foster's Home for Imaginary Friends",
+        description: 'A home for imaginary friends.', year: 2004, rating: 'TV-Y7',
+        images: {
+            backgrounds: ['https://img.test/series-backdrop.jpg'],
+            posterarts: ['https://img.test/series-poster-2x3.jpg'],
+        },
+        genres: ['Kids', 'Comedy'],
+        children: [{ id: String(season), type: 'a', title: `Season ${season}`, children: details }],
+    });
+    return [
+        {
+            url: 'https://content-cdn.production-public.tubi.io/api/v3/content?content_id=200310461',
+            body: JSON.stringify(seasonOne[0]),
+        },
+        {
+            url: 'https://content-cdn.production-public.tubi.io/api/v3/content?content_id=300019076&pagination%5Bseason%5D=1',
+            body: JSON.stringify(seriesPayload(1, seasonOne)),
+        },
+        {
+            url: 'https://content-cdn.production-public.tubi.io/api/v3/content?content_id=300019076&pagination%5Bseason%5D=2',
+            body: JSON.stringify(seriesPayload(2, seasonTwo)),
+        },
+        {
+            url: 'https://content-cdn.production-public.tubi.io/api/v3/series/300019076/episodes?platform=web',
+            body: JSON.stringify({
+                series_id: 300019076,
+                episodes_by_season: [{
+                    name: 'Season 1', season: 1,
+                    episodes: [
+                        { id: 200310461, num: 1 },
+                        { id: 200310462, num: 2 },
+                        { id: 200310463, num: 3 },
+                    ],
+                }, {
+                    name: 'Season 2', season: 2,
+                    episodes: [{ id: 200310500, num: 1 }],
+                }],
+            }),
+        },
+    ];
+}
+
+test('Tubi Queue Mode resolves an exact episode to its complete available parent catalogue', () => {
+    const catalog = buildTubiCatalog(
+        'https://tubitv.com/tv-shows/200310461/s01-e01-house-of-bloo-s-pt-1',
+        tubiCatalogueFixture(),
+        2_000_000_000 * 1000,
+    );
+    assert.equal(catalog.provider, 'tubi');
+    assert.equal(catalog.seriesTitle, "Foster's Home for Imaginary Friends");
+    assert.equal(catalog.seriesSeasonCount, 2);
+    assert.equal(catalog.seriesEpisodeCount, 3);
+    assert.equal(catalog.seriesPosterUrl, 'https://img.test/series-poster-2x3.jpg');
+    assert.deepEqual(catalog.seasons[0].episodes.map((episode) => episode.id), [
+        'tubi:200310461', 'tubi:200310462',
+    ]);
+    assert.deepEqual(catalog.seasons[1].episodes.map((episode) => episode.id), ['tubi:200310500']);
+    assert.equal(
+        catalog.seasons[0].episodes[0].playbackUrl,
+        'https://tubitv.com/tv-shows/200310461/s01-e01-house-of-bloo-s-pt-1',
+    );
+    assert.equal(catalog.seasons[0].episodes[0].detailUrl, catalog.seasons[0].episodes[0].playbackUrl);
+    assert.equal(catalog.seasons[0].episodes[0].description, "House of Bloo's (Pt. 1) description");
+    assert.equal(catalog.seasons[0].episodes[0].thumbnailUrl, 'https://img.test/200310461-16x9.jpg');
+});
+
+test('Tubi Queue Mode fails closed when its provider-confirmed index lacks episode metadata', () => {
+    assert.throws(
+        () => buildTubiCatalog(
+            'https://tubitv.com/tv-shows/200310461/s01-e01-house-of-bloo-s-pt-1',
+            tubiCatalogueFixture({ incomplete: true }),
+        ),
+        /incomplete catalogue/,
+    );
+});
+
+test('Tubi Queue Mode uses the provider anonymous catalogue flow without opening a tab or requiring a browser session', () => {
+    assert.equal(tubiAdapter.matches(new URL('https://tubitv.com/tv-shows/200310461/example')), true);
+    assert.match(tubiAdapterSource, /device\/anonymous\/signing_key/);
+    assert.match(tubiAdapterSource, /device\/anonymous\/token/);
+    assert.match(tubiAdapterSource, /TUBI-HMAC-SHA256/);
+    assert.match(tubiAdapterSource, /\/series\/\$\{encodeURIComponent\(seriesId\)\}\/episodes\?platform=web/);
+    assert.match(tubiAdapterSource, /pagination\[season\]/);
+    assert.match(tubiAdapterSource, /mapWithConcurrency\(seasonPages, 3/);
+    assert.doesNotMatch(tubiAdapterSource, /chrome\.runtime\.sendMessage/);
+    assert.doesNotMatch(tubiAdapterSource, /chrome\.tabs\.(?:create|update|reload)/);
+    assert.doesNotMatch(backgroundSource, /TUBI_CATALOGUE_DISCOVER|tubiRequestContexts/);
+    assert.match(messageProxySource, /tubi:\s*\/\(\^\|\\\.\)tubitv/);
 });
 
 test('Crunchyroll corrects a detected audio and video timeline offset before metadata', () => {
@@ -1157,6 +1301,7 @@ test('automatic providers keep catalogue discovery inside the extension', async 
         'pbs-kids',
         'netflix',
         'paramountplus',
+        'tubi',
     ]);
     const adapterSource = readFileSync(new URL('../multi-mode/providers/crunchyroll.mjs', import.meta.url), 'utf8');
     assert.match(adapterSource, /async function discoverCrunchyrollCatalog/);
@@ -1352,6 +1497,52 @@ test('Netflix exact watch links resolve their complete parent-series catalogue',
     });
 });
 
+test('Netflix exact watch links read the current CLCS graph when the legacy graph container is empty', async () => {
+    const fixture = netflixPartialCatalogFixture({ total: 12 });
+    const show = {
+        __typename: 'Show', videoId: Number(fixture.showId), title: 'Long Netflix Show',
+        shortSynopsis: 'Series summary',
+        seasons: {
+            totalCount: 1,
+            pageInfo: { hasNextPage: false },
+            edges: [{ node: {
+                __typename: 'Season', videoId: Number(fixture.seasonId), shortTitle: 'Season 1',
+                episodes: {
+                    totalCount: 12,
+                    pageInfo: { hasNextPage: true, endCursor: '' },
+                    edges: fixture.ids.slice(0, 10).map((id, index) => ({ node: {
+                        __typename: 'Episode', videoId: Number(id), number: index + 1,
+                        title: `Episode ${index + 1}`, shortSynopsis: `Public ${index + 1}`,
+                        merchStill300: { available: true, url: `https://images.netflix.test/public-${id}.jpg` },
+                    } })),
+                },
+            } }],
+        },
+    };
+    const context = {
+        title: 'Netflix',
+        models: {
+            graphql: {},
+            nmTitleGQL: { data: { metaData: { topLevelVideoId: Number(fixture.showId) } }, type: 'Model' },
+            graphqlClcs: { data: { request: { clcsHookV2: { result: { videos: [show] } } } } },
+        },
+    };
+    const serialized = JSON.stringify(context).replace(/\//g, '\\x2F');
+    fixture.publicPage = [
+        `<meta property="og:url" content="https://www.netflix.com/title/${fixture.showId}">`,
+        '<script>netflix.reactContext.models.graphql = JSON.parse(\'{"data":{}}\');</script>',
+        `<script>window.netflix = window.netflix || {}; netflix.reactContext = ${serialized};</script>`,
+    ].join('');
+    await withNetflixMemberFixture(fixture, async (requests) => {
+        const catalog = await discoverNetflixCatalog(new URL(`https://www.netflix.com/watch/${fixture.ids[0]}`));
+        assert.equal(catalog.seriesTitle, 'Long Netflix Show');
+        assert.equal(catalog.selectedEpisode.id, `netflix:${fixture.ids[0]}`);
+        assert.equal(catalog.seasons[0].episodes.length, 12);
+        assert.equal(catalog.seasons[0].episodes.at(-1).thumbnailUrl, `https://images.netflix.test/${fixture.ids[11]}.jpg`);
+        assert.equal(requests.filter((request) => request.url === 'https://www.netflix.com/graphql').length, 2);
+    });
+});
+
 test('Netflix Queue Mode excludes provider-confirmed unreleased episodes', async () => {
     const fixture = netflixPartialCatalogFixture({ total: 13, unavailable: [13] });
     await withNetflixMemberFixture(fixture, async () => {
@@ -1446,13 +1637,17 @@ test('HBO Max Queue Mode starts only the exact routed player and never clicks a 
         messageProxySource.indexOf('async function activateExactMaxQueuePlayer'),
         messageProxySource.indexOf('chrome.runtime.onMessage.addListener'),
     );
-    assert.match(maxBranch, /control\.video\.play\(\)/);
+    assert.match(maxBranch, /control\.video\.muted = true/);
+    assert.match(maxBranch, /const playAttempt = control\.video\.play\(\)/);
+    assert.match(maxBranch, /playAttempt\?\.catch\?\.\(\(\) => \{\}\)/);
     assert.doesNotMatch(maxBranch, /control\.button\.click\(\)/);
     assert.match(hboMaxAdapterSource, /for \(let attempt = 0; attempt < 60; attempt \+= 1\)/);
     assert.match(hboMaxAdapterSource, /await delay\(500\)/);
     assert.match(hboMaxAdapterSource, /playbackUrl: context\.playbackUrl/);
     assert.match(hboMaxAdapterSource, /target: \{ tabId, allFrames: true \}/);
-    assert.match(hboMaxAdapterSource, /await video\.play\(\)/);
+    assert.match(hboMaxAdapterSource, /video\.muted = true/);
+    assert.match(hboMaxAdapterSource, /const playAttempt = video\.play\(\)/);
+    assert.match(hboMaxAdapterSource, /playAttempt\?\.catch\?\.\(\(\) => \{\}\)/);
     assert.match(queuePageSource, /const initialPageUrl = job\.playbackUrl/);
     const maxQueueStartupBranch = queuePageSource.slice(
         queuePageSource.indexOf('function requestAutomaticPlayback'),
@@ -1505,6 +1700,43 @@ test('HBO Max Queue Mode starts only the exact routed player and never clicks a 
     assert.match(queuePageSource, /seriesTitle: job\.seriesTitle/);
 });
 
+test('HBO Max keeps browser capture by default and switches selected episodes to one Unshackle job only when requested', () => {
+    const catalog = {
+        provider: 'max', mediaKind: 'series', seriesTitle: 'Example Max Series',
+        sourceUrl: 'https://www.hbomax.com/show/11111111-1111-4111-8111-111111111111',
+        discovery: 'provider-adapter',
+        seasons: [{ id: 'max-season-1', number: 1, title: 'Season 1', episodes: [
+            { id: 'max:one', provider: 'max', seasonNumber: 1, episodeNumber: 1, title: 'One', selected: true,
+                playbackUrl: 'https://play.hbomax.com/video/watch/22222222-2222-4222-8222-222222222222',
+                detailUrl: 'https://www.hbomax.com/show/11111111-1111-4111-8111-111111111111' },
+            { id: 'max:two', provider: 'max', seasonNumber: 1, episodeNumber: 2, title: 'Two', selected: false,
+                playbackUrl: 'https://play.hbomax.com/video/watch/33333333-3333-4333-8333-333333333333',
+                detailUrl: 'https://www.hbomax.com/show/11111111-1111-4111-8111-111111111111' },
+        ] }],
+    };
+    const browserJobs = buildBatchJobs(catalog, {
+        ...DEFAULT_MULTI_MODE_SETTINGS, destination: '/tmp/HBO Max',
+    });
+    assert.equal(browserJobs.length, 1);
+    assert.equal(browserJobs[0].executionMode, 'browser-capture');
+    assert.equal(browserJobs[0].playbackUrl, catalog.seasons[0].episodes[0].playbackUrl);
+
+    const [backendJob] = buildBatchJobs(catalog, {
+        ...DEFAULT_MULTI_MODE_SETTINGS, destination: '/tmp/HBO Max',
+        hboMax: { useUnshackle: true, quality: '1080', language: 'orig,en', subtitleLanguage: 'en' },
+    });
+    assert.equal(backendJob.executionMode, 'external-backend');
+    assert.equal(backendJob.backendId, 'hbo-max');
+    assert.equal(backendJob.sourceUrl, catalog.sourceUrl);
+    assert.match(backendJob.backendArguments.join(' '), /--wanted S01E01/);
+    assert.deepEqual(backendJob.backendArguments.slice(0, 8), [
+        '--quality', '1080', '--range', 'SDR', '--lang', 'orig,en', '--s-lang', 'en',
+    ]);
+    assert.equal(isHBOMaxPage(catalog.seasons[0].episodes[0].playbackUrl), true);
+    assert.equal(normalizeHBOMaxSettings().useUnshackle, false);
+    assert.doesNotMatch(buildHBOMaxArguments({ useUnshackle: true }).join(' '), /unshackle|remote|proxy/i);
+});
+
 test('HBO Max Queue Mode consumes the same fresh sparkled log shown by the normal panel', () => {
     assert.match(queuePageSource, /async function dispatchVisibleMaxSparkle\(job, navigationId, tabId, log\)/);
     assert.match(queuePageSource, /async function claimVisibleMaxSparkle\(job, navigationId, tabId\)/);
@@ -1520,10 +1752,15 @@ test('HBO Max Queue Mode consumes the same fresh sparkled log shown by the norma
 test('HBO Max sparkles are atomically claimed across every open Queue tab', () => {
     assert.match(queuePageSource, /type: 'MULTI_MODE_CLAIM_MAX_SPARKLE'/);
     assert.match(queuePageSource, /maxSparkleClaimIdentity = `\$\{message\.capture\.pssh \|\| ''\}\\n\$\{message\.capture\.manifest\.url\}`/);
+    assert.match(queuePageSource, /activeCapture\.launchStarted = true;[\s\S]*?type: 'MULTI_MODE_CLAIM_MAX_SPARKLE'/);
+    assert.match(queuePageSource, /episodeUrl: job\.playbackUrl/);
     assert.match(queuePageSource, /if \(!claim\?\.claimed[\s\S]*?return;/);
     assert.match(backgroundSource, /let maxQueueSparkleLaunchClaims = new Map\(\)/);
+    assert.match(backgroundSource, /const maxQueueSparkleClaimTtlMs = 2 \* 60 \* 1000/);
     assert.match(backgroundSource, /case "MULTI_MODE_CLAIM_MAX_SPARKLE"/);
-    assert.match(backgroundSource, /maxQueueSparkleLaunchClaims\.has\(identity\)/);
+    assert.match(backgroundSource, /const claimKey = `\$\{episodeUrl\}\\n\$\{identity\}`/);
+    assert.match(backgroundSource, /maxQueueSparkleLaunchClaims\.has\(claimKey\)/);
+    assert.match(backgroundSource, /now - Number\(claim\?\.claimedAtMs \|\| 0\) >= maxQueueSparkleClaimTtlMs/);
     assert.match(queuePageSource, /type: 'MULTI_MODE_RELEASE_MAX_SPARKLE'/);
 });
 
@@ -1674,6 +1911,189 @@ test('extension-owned HBO Max discovery builds the normal season and episode pic
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.chrome = originalChrome;
+    }
+});
+
+test('HBO Max discovery follows every advertised season selector without changing playback URLs', async () => {
+    const originalFetch = globalThis.fetch;
+    const showId = 'b9c27771-247a-459d-b751-85460d3fd5a2';
+    const requests = [];
+    const episode = (id, number, title) => ({
+        episodeNumber: number,
+        episodeUrl: `/show/${showId}/episode/${id}`,
+        title: { full: title },
+        images: { default: `https://img.test/${id}.jpg` },
+    });
+    const seasonOne = {
+        seasonId: '11111111-1111-4111-8111-111111111111',
+        seasonNumber: 1,
+        seasonNumberSlug: '',
+        numberOfEpisodes: 1,
+        episodes: [episode('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 1, 'Season One')],
+    };
+    const seasonTwo = {
+        seasonId: '22222222-2222-4222-8222-222222222222',
+        seasonNumber: 2,
+        seasonNumberSlug: 's2',
+        numberOfEpisodes: 2,
+        episodes: [],
+    };
+    const seasonThree = {
+        seasonId: '33333333-3333-4333-8333-333333333333',
+        seasonNumber: 3,
+        seasonNumberSlug: 's3',
+        numberOfEpisodes: 1,
+        episodes: [],
+    };
+    const record = (seasons) => ({
+        hbomaxId: showId,
+        title: { full: 'All Seasons Example' },
+        images: { 'cover-artwork': 'https://img.test/poster.jpg' },
+        seasons,
+    });
+    const page = (seasons, selectedSeasonNumber = null) => `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+        props: { pageProps: { selectedSeasonNumber, mappedData: { show: JSON.stringify(record(seasons)) } } },
+    })}</script>`;
+    const responses = new Map([
+        [`https://www.hbomax.com/show/${showId}`, page([seasonOne, seasonTwo, seasonThree])],
+        [`https://www.hbomax.com/show/${showId}/s2`, page([
+            { ...seasonOne, numberOfEpisodes: 0, episodes: [] },
+            { ...seasonTwo, episodes: [
+                episode('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 1, 'Season Two One'),
+                episode('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 2, 'Season Two Two'),
+            ] },
+            seasonThree,
+        ], 2)],
+        [`https://www.hbomax.com/show/${showId}/s3`, page([
+            { ...seasonOne, numberOfEpisodes: 0, episodes: [] },
+            seasonTwo,
+            { ...seasonThree, episodes: [episode('dddddddd-dddd-4ddd-8ddd-dddddddddddd', 1, 'Season Three')] },
+        ], 3)],
+    ]);
+    globalThis.fetch = async (input) => {
+        const url = String(input);
+        requests.push(url);
+        return {
+            ok: responses.has(url),
+            status: responses.has(url) ? 200 : 404,
+            async text() { return responses.get(url) || ''; },
+        };
+    };
+    try {
+        const catalog = await discoverHBOMaxCatalog(new URL(`https://play.hbomax.com/show/${showId}/s2`));
+        assert.deepEqual(requests.sort(), [...responses.keys()].sort());
+        assert.equal(catalog.seriesSeasonCount, 3);
+        assert.equal(catalog.seriesEpisodeCount, 4);
+        assert.deepEqual(catalog.seasons.map((season) => [season.number, season.episodes.length]), [
+            [1, 1], [2, 2], [3, 1],
+        ]);
+        assert.deepEqual(catalog.seasons[1].episodes.map((item) => item.playbackUrl), [
+            'https://play.hbomax.com/video/watch/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            'https://play.hbomax.com/video/watch/cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        ]);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('HBO Max discovery refuses a partial multi-season catalogue when an advertised season cannot load', async () => {
+    const originalFetch = globalThis.fetch;
+    const showId = 'b9c27771-247a-459d-b751-85460d3fd5a2';
+    const record = {
+        hbomaxId: showId,
+        title: { full: 'Incomplete Example' },
+        images: { default: 'https://img.test/wide.jpg' },
+        seasons: [
+            {
+                seasonId: '11111111-1111-4111-8111-111111111111', seasonNumber: 1,
+                seasonNumberSlug: '', numberOfEpisodes: 1,
+                episodes: [{
+                    episodeNumber: 1,
+                    episodeUrl: '/video/watch/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+                    title: { full: 'Available Episode' },
+                }],
+            },
+            {
+                seasonId: '22222222-2222-4222-8222-222222222222', seasonNumber: 2,
+                seasonNumberSlug: 's2', numberOfEpisodes: 0, episodes: [],
+            },
+        ],
+    };
+    const page = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+        props: { pageProps: { mappedData: { show: JSON.stringify(record) } } },
+    })}</script>`;
+    globalThis.fetch = async (input) => ({
+        ok: String(input) === `https://www.hbomax.com/show/${showId}`,
+        status: String(input).endsWith('/s2') ? 503 : 200,
+        async text() { return page; },
+    });
+    try {
+        await assert.rejects(
+            discoverHBOMaxCatalog(new URL(`https://www.hbomax.com/show/${showId}`)),
+            /catalogue request failed \(503\)/,
+        );
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('HBO Max discovery recombines provider-confirmed split show identity and season records', async () => {
+    const originalFetch = globalThis.fetch;
+    const showId = '50cd4e99-04ee-427b-a3b4-da721ed05d9c';
+    const episodeId = '81456ed2-4706-4905-97ab-96a73a9c1f81';
+    const schema = {
+        '@context': 'http://schema.org',
+        '@type': 'TVSeries',
+        url: `https://www.max.com/shows/${showId}`,
+        name: 'Heated Rivalry',
+        image: 'https://img.test/heated-rivalry-wide.jpg',
+        genre: ['Sports', 'Drama'],
+        contentRating: ['TV-MA'],
+        description: 'Two hockey stars fall into a secret romance.',
+    };
+    const seasons = [{
+        seasonId: 'b9f1d1f8-0ba3-4d33-b4af-2f2c107a3bca',
+        seasonNumber: 1,
+        seasonNumberSlug: '',
+        numberOfEpisodes: 1,
+        episodes: [{
+            episodeNumber: 1,
+            episodeUrl: `/show/${showId}/s1/e1-rookies/${episodeId}`,
+            title: { short: 'Rookies', full: 'Rookies' },
+            summary: { short: 'Episode summary.', full: 'Episode summary.' },
+            images: { default: 'https://img.test/rookies.jpg' },
+        }],
+    }];
+    const page = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+        props: { pageProps: { mappedData: {
+            schema: JSON.stringify(schema),
+            seasons,
+            recommendations: [{
+                hbomaxId: '11111111-1111-4111-8111-111111111111',
+                title: { full: 'Unrelated Recommendation' },
+                images: { default: 'https://img.test/unrelated.jpg' },
+            }],
+        } } },
+    })}</script>`;
+    globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        async text() { return page; },
+    });
+    try {
+        const catalog = await discoverHBOMaxCatalog(new URL(`https://play.hbomax.com/show/${showId}`));
+        assert.equal(catalog.seriesTitle, 'Heated Rivalry');
+        assert.equal(catalog.seriesDescription, 'Two hockey stars fall into a secret romance.');
+        assert.deepEqual(catalog.seriesGenres, ['Sports', 'Drama']);
+        assert.equal(catalog.seriesContentRating, 'TV-MA');
+        assert.equal(catalog.seriesEpisodeCount, 1);
+        assert.equal(catalog.seasons[0].episodes[0].id, `max:${episodeId}`);
+        assert.equal(
+            catalog.seasons[0].episodes[0].playbackUrl,
+            `https://play.hbomax.com/video/watch/${episodeId}`,
+        );
+    } finally {
+        globalThis.fetch = originalFetch;
     }
 });
 

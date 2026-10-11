@@ -29,6 +29,13 @@ import {
 } from "../multi-mode/netflix-settings.mjs";
 import { discoverNetflixCatalog } from "../multi-mode/providers/netflix.mjs";
 import {
+    buildHBOMaxArguments,
+    getHBOMaxPageTitle,
+    isHBOMaxPage,
+    mountHBOMaxSettings,
+    normalizeHBOMaxSettings,
+} from "../multi-mode/hbo-max-settings.mjs";
+import {
     buildBBCIPlayerCommand,
     isBBCIPlayerEpisodePage,
     mountBBCIPlayerSettings,
@@ -50,6 +57,10 @@ let activeNetflixUrl = '';
 let activeNetflixTitle = '';
 let activeNetflixEpisode = null;
 let netflixSettings = normalizeNetflixSettings();
+let activeHBOMaxUrl = '';
+let activeHBOMaxTitle = '';
+let activeHBOMaxMetadataUrl = '';
+let hboMaxSettings = normalizeHBOMaxSettings();
 let bbcIPlayerSettings = normalizeBBCIPlayerSettings();
 let activeBBCIPlayerUrl = '';
 let activeBBCIPlayerTitle = '';
@@ -410,6 +421,90 @@ async function refreshParamountPlusNormalMode() {
         await loadSelectedMetadataGetterConfig();
     }
     await refreshParamountPlusNormalStatus();
+}
+
+function updateHBOMaxNormalPresentation() {
+    const active = Boolean(activeHBOMaxUrl);
+    const useUnshackle = active && hboMaxSettings.useUnshackle;
+    document.getElementById('hbo-max-normal-card').hidden = !active;
+    document.getElementById('hbo-max-normal-use-unshackle').checked = hboMaxSettings.useUnshackle;
+    document.getElementById('hbo-max-normal-browser-note').hidden = useUnshackle;
+    document.getElementById('hbo-max-normal-backend-fields').hidden = !useUnshackle;
+    for (const id of ['wvd', 'remote', 'command-options', 'captured-media-card']) {
+        document.getElementById(id).hidden = useUnshackle;
+    }
+    document.getElementById('hbo-max-normal-preview').textContent = buildHBOMaxArguments({
+        ...hboMaxSettings,
+        wanted: '',
+        latestEpisode: false,
+    }).join(' ');
+}
+
+async function refreshHBOMaxNormalMode() {
+    let activeTab = {};
+    try {
+        [activeTab = {}] = await chrome.tabs.query({ active: true, currentWindow: true });
+    } catch { activeTab = {}; }
+    activeHBOMaxUrl = isHBOMaxPage(activeTab.url || '') ? activeTab.url : '';
+    activeHBOMaxTitle = activeHBOMaxUrl ? getHBOMaxPageTitle(activeHBOMaxUrl, activeTab.title || '') : '';
+    activeHBOMaxMetadataUrl = activeHBOMaxUrl;
+    if (activeHBOMaxUrl) {
+        try {
+            const resolved = await chrome.runtime.sendMessage({
+                type: 'MAX_RESOLVE_CATALOG_URL',
+                url: activeHBOMaxUrl,
+            });
+            if (resolved?.catalogUrl) activeHBOMaxMetadataUrl = resolved.catalogUrl;
+        } catch { /* The exact open Max URL remains valid for the backend. */ }
+    }
+    updateHBOMaxNormalPresentation();
+    await refreshHBOMaxNormalStatus();
+}
+
+async function refreshHBOMaxNormalStatus(message = '', warning = false) {
+    const status = document.getElementById('hbo-max-normal-status');
+    const button = document.getElementById('hbo-max-normal-run');
+    const config = currentMediaFabCompanionConfig();
+    let error = !config.enabled ? 'Enable the Companion below.' : mediaFabCompanionValidationMessage(config);
+    const mme = currentMetadataGetterConfig();
+    if (!error && mme.enabled && !mme.projectFolder.startsWith('/')) {
+        error = 'Enter Media Metadata and Extras Getter’s absolute project-folder path.';
+    }
+    status.className = `handoff-status${error || warning ? ' is-warning' : ' is-ready'}`;
+    status.textContent = message || error || '';
+    button.disabled = Boolean(error) || !activeHBOMaxUrl || !hboMaxSettings.useUnshackle;
+}
+
+async function runHBOMaxNormal() {
+    const button = document.getElementById('hbo-max-normal-run');
+    button.disabled = true;
+    button.textContent = 'Starting…';
+    try {
+        const companionConfig = currentMediaFabCompanionConfig();
+        const metadata = currentMetadataGetterConfig();
+        const job = {
+            provider: 'max', backendId: 'hbo-max', executionMode: 'external-backend',
+            seriesTitle: activeHBOMaxTitle || getHBOMaxPageTitle(activeHBOMaxUrl),
+            sourceUrl: activeHBOMaxUrl,
+            metadataDetailUrl: activeHBOMaxMetadataUrl || activeHBOMaxUrl,
+            outputDirectory: companionConfig.destination,
+            backendArguments: buildHBOMaxArguments({ ...hboMaxSettings, wanted: '', latestEpisode: false }),
+            backendServiceArguments: [],
+            metadata: { ...metadata, getter: 'mme' },
+        };
+        await mediafabCompanion.request('preflight_external_backends', {
+            backendIds: ['hbo-max'], destination: companionConfig.destination,
+            companionFolder: companionConfig.projectFolder, jobs: [job],
+        });
+        await mediafabCompanion.request('launch_external_single', {
+            userInitiated: true, companionFolder: companionConfig.projectFolder, job,
+        });
+        await refreshHBOMaxNormalStatus('Started HBO Max in Terminal.');
+    } catch (error) {
+        await refreshHBOMaxNormalStatus(`Could not start HBO Max — ${error.message}`, true);
+    } finally {
+        button.textContent = 'Run';
+    }
 }
 
 async function refreshNetflixNormalMode() {
@@ -1479,6 +1574,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     await loadSelectedMetadataGetterConfig();
     paramountPlusSettings = normalizeParamountPlusSettings(await SettingsManager.getParamountPlusSettings());
     netflixSettings = normalizeNetflixSettings(await SettingsManager.getNetflixSettings());
+    hboMaxSettings = normalizeHBOMaxSettings(await SettingsManager.getHBOMaxSettings());
     bbcIPlayerSettings = normalizeBBCIPlayerSettings(await SettingsManager.getBBCIPlayerSettings());
     mountBBCIPlayerSettings(
         document.getElementById('bbc-iplayer-normal-settings-fields'),
@@ -1512,6 +1608,24 @@ document.addEventListener('DOMContentLoaded', async function () {
         },
         { hiddenKeys: ['wanted', 'latestEpisode'] },
     );
+    mountHBOMaxSettings(
+        document.getElementById('hbo-max-normal-settings-fields'),
+        hboMaxSettings,
+        async (next) => {
+            hboMaxSettings = normalizeHBOMaxSettings({ ...next, useUnshackle: hboMaxSettings.useUnshackle });
+            updateHBOMaxNormalPresentation();
+            await SettingsManager.saveHBOMaxSettings(hboMaxSettings);
+            await refreshHBOMaxNormalStatus();
+        },
+        { hiddenKeys: ['wanted', 'latestEpisode'] },
+    );
+    document.getElementById('hbo-max-normal-use-unshackle').addEventListener('change', async (event) => {
+        hboMaxSettings = normalizeHBOMaxSettings({ ...hboMaxSettings, useUnshackle: event.target.checked });
+        await SettingsManager.saveHBOMaxSettings(hboMaxSettings);
+        updateHBOMaxNormalPresentation();
+        await refreshHBOMaxNormalStatus();
+    });
+    document.getElementById('hbo-max-normal-run').addEventListener('click', runHBOMaxNormal);
     document.getElementById('netflix-normal-preview').textContent = [
         ...buildNetflixArguments({ ...netflixSettings, wanted: '', latestEpisode: false }),
         'NF', ...buildNetflixServiceArguments(netflixSettings),
@@ -1521,6 +1635,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     document.getElementById('paramountplus-normal-run').addEventListener('click', runParamountPlusNormal);
     await refreshParamountPlusNormalMode();
     await refreshNetflixNormalMode();
+    await refreshHBOMaxNormalMode();
     await refreshBBCIPlayerNormalMode();
     SettingsManager.setSelectedDeviceType(await SettingsManager.getSelectedDeviceType());
     await DeviceManager.loadSetAllWidevineDevices();
