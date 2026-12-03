@@ -419,13 +419,35 @@ function getSubtitleSidecarNames(subtitles) {
     });
 }
 
-function createExternalSubtitleCommands(subtitles, outputDirectory, quoteChar, safeQuoteChar) {
+function subtitleCommandPath(outputDirectory, filename, quoteChar, jobScoped = false) {
+    return jobScoped
+        ? `"$mediafab_subtitle_dir/${filename}"`
+        : `${quoteChar}${joinOutputPath(outputDirectory, filename)}${quoteChar}`;
+}
+
+function createExternalSubtitleCommands(
+    subtitles,
+    outputDirectory,
+    quoteChar,
+    safeQuoteChar,
+    jobScoped = false,
+) {
     const uniqueSubtitles = getUniqueSubtitleFiles(subtitles);
     const subtitleNames = getSubtitleSidecarNames(subtitles);
     return uniqueSubtitles.map((subtitle, index) => {
         const subtitleName = subtitleNames[index];
-        const temporaryFile = joinOutputPath(outputDirectory, `.${subtitleName}.vtt`);
-        const outputFile = joinOutputPath(outputDirectory, subtitleName);
+        const temporaryFile = subtitleCommandPath(
+            outputDirectory,
+            `.${subtitleName}.vtt`,
+            quoteChar,
+            jobScoped,
+        );
+        const outputFile = subtitleCommandPath(
+            outputDirectory,
+            subtitleName,
+            quoteChar,
+            jobScoped,
+        );
         const headers = formatHeaders(subtitle.headers, '-H', quoteChar, safeQuoteChar);
         const ffmpegHeaders = /^https?:/i.test(subtitle.url)
             ? formatFfmpegHeaders(subtitle.headers)
@@ -435,7 +457,7 @@ function createExternalSubtitleCommands(subtitles, outputDirectory, quoteChar, s
         const curlCommand = [
             'curl --fail --location --silent --show-error --connect-timeout 20 --max-time 120',
             headers,
-            `--output ${quoteChar}${sourceIsSrt ? outputFile : temporaryFile}${quoteChar}`,
+            `--output ${sourceIsSrt ? outputFile : temporaryFile}`,
             `${quoteChar}${subtitle.url}${quoteChar}`,
         ].filter(Boolean).join(' ');
         const downloadCommand = sourceIsPlaylist
@@ -444,28 +466,33 @@ function createExternalSubtitleCommands(subtitles, outputDirectory, quoteChar, s
                 ffmpegHeaders,
                 '-allowed_extensions ALL',
                 `-i ${quoteChar}${subtitle.url}${quoteChar}`,
-                `${quoteChar}${outputFile}${quoteChar}`,
+                outputFile,
             ].filter(Boolean).join(' ')
             : [
                 curlCommand,
                 sourceIsSrt ? '' : '&&',
-                sourceIsSrt ? '' : `ffmpeg -hide_banner -loglevel error -nostats -y -i ${quoteChar}${temporaryFile}${quoteChar} ${quoteChar}${outputFile}${quoteChar}`,
+                sourceIsSrt ? '' : `ffmpeg -hide_banner -loglevel error -nostats -y -i ${temporaryFile} ${outputFile}`,
                 sourceIsSrt ? '' : '&&',
-                sourceIsSrt ? '' : `rm -f ${quoteChar}${temporaryFile}${quoteChar}`,
+                sourceIsSrt ? '' : `rm -f ${temporaryFile}`,
             ].filter(Boolean).join(' ');
         const subtitleCount = uniqueSubtitles.length;
         const statusMessage = `Downloading... (${index + 1}/${subtitleCount})`;
-        const logFile = joinOutputPath(outputDirectory, `.${subtitleName}.download.log`);
+        const logFile = subtitleCommandPath(
+            outputDirectory,
+            `.${subtitleName}.download.log`,
+            quoteChar,
+            jobScoped,
+        );
         return [
             '() {',
             'emulate -L zsh;',
             'setopt no_monitor;',
-            `local mediafab_subtitle_log=${quoteChar}${logFile}${quoteChar} mediafab_subtitle_job;`,
+            `local mediafab_subtitle_log=${logFile} mediafab_subtitle_job;`,
             `( ${downloadCommand} ) > "$mediafab_subtitle_log" 2>&1 &`,
             'mediafab_subtitle_job=$!;',
             `mediafab_subtitle_spinner "$mediafab_subtitle_job" ${quoteChar}${statusMessage}${quoteChar};`,
             'if wait "$mediafab_subtitle_job"; then rm -f "$mediafab_subtitle_log"; else printf \'%s\\n\' \'MediaFab warning: A separately captured subtitle failed; continuing to the metadata handoff.\' >&2; cat "$mediafab_subtitle_log" >&2; rm -f "$mediafab_subtitle_log";',
-            `rm -f ${quoteChar}${temporaryFile}${quoteChar} ${quoteChar}${outputFile}${quoteChar};`,
+            `rm -f ${temporaryFile} ${outputFile};`,
             'typeset -g mediafab_subtitle_failures=$(( ${mediafab_subtitle_failures:-0} + 1 )); return 0; fi;',
             '}',
         ].join(' ');
@@ -486,7 +513,12 @@ function createSubtitleCompletionCommand(subtitleCount, quoteChar) {
         : `if (( \${mediafab_subtitle_failures:-0} == 0 )); then printf '%s\\n\\n' ${quoteChar}MediaFab note: subtitle(s) completed downloading.${quoteChar}; else printf '%s\\n\\n' ${quoteChar}MediaFab warning: \${mediafab_subtitle_failures} separately captured subtitle(s) failed; metadata processing will continue.${quoteChar}; fi`;
 }
 
-export function createSubtitleRetentionCommand(subtitleNames, outputDirectory, quoteChar = '"') {
+export function createSubtitleRetentionCommand(
+    subtitleNames,
+    outputDirectory,
+    quoteChar = '"',
+    jobScoped = false,
+) {
     const groups = new Map();
     for (const name of subtitleNames) {
         const canonicalName = name.replace(/\.\d{2}(?=\.srt$)/i, '');
@@ -501,7 +533,9 @@ export function createSubtitleRetentionCommand(subtitleNames, outputDirectory, q
         commands.push([
             '() {',
             'emulate -L zsh;',
-            `local mediafab_output_dir=${quoteChar}${outputDirectory}${quoteChar};`,
+            jobScoped
+                ? 'local mediafab_output_dir="$mediafab_subtitle_dir";'
+                : `local mediafab_output_dir=${quoteChar}${outputDirectory}${quoteChar};`,
             `local mediafab_canonical=${quoteChar}${canonicalName}${quoteChar};`,
             `local -a mediafab_candidates=(${serializedNames});`,
             'local mediafab_name mediafab_file mediafab_keep="" mediafab_cues=0 mediafab_max_cues=-1;',
@@ -524,7 +558,13 @@ export function createSubtitleRetentionCommand(subtitleNames, outputDirectory, q
     return commands.join(' && ');
 }
 
-function createSubtitleSidecarNamingCommand(subtitleNames, outputDirectory, quoteChar, resolvedMediaFile = false) {
+function createSubtitleSidecarNamingCommand(
+    subtitleNames,
+    outputDirectory,
+    quoteChar,
+    resolvedMediaFile = false,
+    jobScoped = false,
+) {
     if (subtitleNames.length === 0) {
         return '';
     }
@@ -532,7 +572,9 @@ function createSubtitleSidecarNamingCommand(subtitleNames, outputDirectory, quot
     return [
         '() {',
         'emulate -L zsh;',
-        `local mediafab_output_dir=${quoteChar}${outputDirectory}${quoteChar};`,
+        jobScoped
+            ? 'local mediafab_output_dir="$mediafab_subtitle_dir";'
+            : `local mediafab_output_dir=${quoteChar}${outputDirectory}${quoteChar};`,
         'local -a mediafab_video_files mediafab_subtitle_names;',
         resolvedMediaFile
             ? 'mediafab_video_files=("$mediafab_media_file");'
@@ -680,11 +722,13 @@ export function buildNormalMediaCommand({
     const videoCommand = managedTemporaryDirectory
         ? `() { ${rawVideoCommand}; mediafab_downloader_status=$?; ${managedTemporaryDirectory ? 'rm -rf -- "$mediafab_temp_dir"; ' : ''}return $mediafab_downloader_status; }`
         : rawVideoCommand;
+    const useJobScopedSubtitleStaging = needsResolvedMediaFile;
     const subtitleCommands = createExternalSubtitleCommands(
         subtitles,
         resolvedOutputDirectory,
         quoteChar,
         safeQuoteChar,
+        useJobScopedSubtitleStaging,
     );
     const subtitleCount = subtitleCommands.length;
     const subtitleNames = getSubtitleSidecarNames(subtitles);
@@ -702,20 +746,34 @@ export function buildNormalMediaCommand({
         needsResolvedMediaFile ? createCrunchyrollDownloadMarkerCommand(resolvedOutputDirectory) : '',
         managedTemporaryDirectory,
         videoCommand,
-        needsResolvedMediaFile ? createCrunchyrollMediaResolutionCommand(resolvedOutputDirectory) : '',
+        needsResolvedMediaFile
+            ? createCrunchyrollMediaResolutionCommand(resolvedOutputDirectory, Boolean(providerIdentity))
+            : '',
         isCrunchyrollPage(metadata.pageUrl) ? createCrunchyrollTimelineCorrectionCommand() : '',
+        useJobScopedSubtitleStaging && subtitleCount > 0
+            ? 'mediafab_subtitle_dir=$(mktemp -d "${TMPDIR:-/tmp}/mediafab-subtitles.XXXXXX")'
+            : '',
         createSubtitleStatusCommand(subtitleCount, quoteChar),
         subtitleCommands.length > 0 ? 'mediafab_subtitle_failures=0' : '',
         subtitleCommands.length > 0 ? createSubtitleSpinnerFunction() : '',
         ...subtitleCommands,
         createSubtitleCompletionCommand(subtitleCount, quoteChar),
-        createSubtitleRetentionCommand(subtitleNames, resolvedOutputDirectory, quoteChar),
+        createSubtitleRetentionCommand(
+            subtitleNames,
+            resolvedOutputDirectory,
+            quoteChar,
+            useJobScopedSubtitleStaging,
+        ),
         createSubtitleSidecarNamingCommand(
             subtitleNames,
             resolvedOutputDirectory,
             quoteChar,
             usesResolvedMMEHandoff,
+            useJobScopedSubtitleStaging,
         ),
+        useJobScopedSubtitleStaging && subtitleCount > 0
+            ? 'rm -rf -- "$mediafab_subtitle_dir"'
+            : '',
         createWorkDirectoryCleanupCommand(resolvedOutputDirectory, quoteChar),
         createMetadataStartCommand(metadataGetterType, metadataGetterConfig, quoteChar),
         metadataHandoff,

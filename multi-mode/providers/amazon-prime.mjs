@@ -122,6 +122,7 @@ export function amazonPrimeEpisodeRecords(page, seasonNumber) {
             playbackUrl,
             detailUrl,
             amazonEpisodeIdentity: {
+                status: 'resolved',
                 gti,
                 compactGTI,
                 asins,

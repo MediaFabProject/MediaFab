@@ -563,30 +563,30 @@ function emitProtectedLogToMultiMode(tabId, log) {
         Number(log?.tabId) !== Number(tabId)
         || protectedLogCapturedAtMs(log) < Number(state.armedAtMs || state.registeredAtMs || 0)
     );
-    if (logPredatesCurrentMaxCapture && hasUsableContentKeys(log?.keys || [])) {
-        // A repeated Max playback can reuse an already-cached key log. The
-        // popup may legitimately show that sparkle immediately, but Queue Mode
-        // must never reuse its stale signed MPD or former tab identity. Bind
-        // those keys only to a matching manifest observed by this armed worker.
+    if (logPredatesCurrentMaxCapture) {
+        if (!hasUsableContentKeys(log?.keys || [])) return;
+        // Max can legitimately reuse a cached key response while moving from
+        // its bumper to the programme, but its old signed manifest, subtitles,
+        // and page identity belong to the prior item. Retain only the keys and
+        // reconcile them with this armed worker's matching programme manifest.
+        markMultiModeProtected(tabId);
+        state.protectedResult = { keys: log.keys || [], pssh: log.pssh_data || null };
         const currentManifests = selectMaxManifestForKeys(
             [...state.manifests.values()],
             log.keys || [],
         );
-        markMultiModeProtected(tabId);
-        state.protectedResult = { keys: log.keys || [], pssh: log.pssh_data || null };
-        if (currentManifests.length > 0) {
-            currentLog = {
-                ...log,
-                tabId,
-                captureId: state.captureId || '',
-                url: state.pageUrl,
-                capturedAtMs: Date.now(),
-                manifests: currentManifests,
-            };
-        } else {
+        if (currentManifests.length === 0) {
             emitMultiModeCaptureReady(tabId, state.protectedResult);
             return;
         }
+        currentLog = {
+            ...log,
+            tabId,
+            captureId: state.captureId || '',
+            url: state.pageUrl,
+            capturedAtMs: Date.now(),
+            manifests: currentManifests,
+        };
     }
     if (dispatchFirstMaxSparkledCapture(tabId, currentLog)) return;
     if (state?.armed) {
@@ -719,6 +719,27 @@ function canonicalDisneyEntityUrl(value) {
     } catch {
         return '';
     }
+}
+
+function disneyPageIdentity(value) {
+    try {
+        const parsed = new URL(value);
+        const match = parsed.pathname.match(
+            /\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:play\/|browse\/entity-)([0-9a-f-]{36})(?:\/|$)/i,
+        );
+        return isDisneyPageUrl(value) && match ? match[1].toLowerCase() : '';
+    } catch {
+        return '';
+    }
+}
+
+function disneyMetadataLinkForCapture(tabId, tabUrl = '') {
+    const entry = disneyMetadataLinks.get(tabId);
+    if (!entry || typeof entry !== 'object') return '';
+    const currentIdentity = disneyPageIdentity(tabUrl);
+    return currentIdentity && currentIdentity === entry.pageIdentity
+        ? entry.detailUrl
+        : '';
 }
 
 function isMaxMediaManifestUrl(value) {
@@ -1130,7 +1151,7 @@ async function parseClearKey(body, sendResponse, tab_url, tab_id = -1) {
         amazonEpisodeIdentity,
         maxMetadataDetailUrl: maxMetadataLinkForCapture(tab_id, tab_url),
         maxEpisodeIdentity: maxEpisodeIdentityForCapture(tab_url),
-        disneyMetadataDetailUrl: disneyMetadataLinks.get(tab_id) || '',
+        disneyMetadataDetailUrl: disneyMetadataLinkForCapture(tab_id, tab_url),
     }
     logs.push(log);
     recordProviderCaptureStage(tab_id, 'keys-extracted');
@@ -1264,7 +1285,7 @@ async function parseLicense(body, sendResponse, tab_url, tab_id = -1) {
         amazonEpisodeIdentity,
         maxMetadataDetailUrl: maxMetadataLinkForCapture(tab_id, tab_url),
         maxEpisodeIdentity: maxEpisodeIdentityForCapture(tab_url),
-        disneyMetadataDetailUrl: disneyMetadataLinks.get(tab_id) || '',
+        disneyMetadataDetailUrl: disneyMetadataLinkForCapture(tab_id, tab_url),
     }
     logs.push(log);
     recordProviderCaptureStage(tab_id, 'keys-extracted');
@@ -1394,7 +1415,7 @@ async function parseLicenseRemote(body, sendResponse, tab_url, tab_id = -1) {
         amazonEpisodeIdentity,
         maxMetadataDetailUrl: maxMetadataLinkForCapture(tab_id, tab_url),
         maxEpisodeIdentity: maxEpisodeIdentityForCapture(tab_url),
-        disneyMetadataDetailUrl: disneyMetadataLinks.get(tab_id) || '',
+        disneyMetadataDetailUrl: disneyMetadataLinkForCapture(tab_id, tab_url),
     }
     logs.push(log);
     recordProviderCaptureStage(tab_id, 'keys-extracted');
@@ -1501,8 +1522,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
             case "DISNEY_METADATA_LINK": {
                 const detailUrl = canonicalDisneyEntityUrl(message.body);
-                if (detailUrl) {
-                    disneyMetadataLinks.set(tab_id, detailUrl);
+                const pageIdentity = disneyPageIdentity(tab_url);
+                if (detailUrl && pageIdentity) {
+                    disneyMetadataLinks.set(tab_id, { detailUrl, pageIdentity });
                     for (const log of logs.filter((item) => item.url === tab_url)) {
                         log.disneyMetadataDetailUrl = detailUrl;
                         if (log.pssh_data) {
@@ -1535,6 +1557,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 // Arm now so a provider request emitted before tabs.onUpdated's
                 // loading notification cannot be rejected as pre-capture.
                 multiModeCaptures.arm(captureTabId, message.pageUrl);
+                if (message.provider === 'disneyplus') {
+                    // The worker tab is reused across Queue items. Never let a
+                    // parent entity resolved for the previous Disney title
+                    // become the next item's metadata identity.
+                    disneyMetadataLinks.delete(captureTabId);
+                }
                 if (message.provider === 'max') {
                     const canonicalDetailUrl = canonicalMaxShowUrlForBackground(message.metadataDetailUrl);
                     if (canonicalDetailUrl) {
@@ -1900,8 +1928,6 @@ chrome.tabs.onCreated.addListener((tab) => {
     if (!Number.isInteger(tab.id) || !Number.isInteger(tab.openerTabId)) return;
     const maxLink = maxMetadataLinks.get(tab.openerTabId);
     if (maxLink) maxMetadataLinks.set(tab.id, maxLink);
-    const disneyLink = disneyMetadataLinks.get(tab.openerTabId);
-    if (disneyLink) disneyMetadataLinks.set(tab.id, disneyLink);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -1933,8 +1959,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         }
         const disneyEntityUrl = canonicalDisneyEntityUrl(nextUrl);
         if (disneyEntityUrl) {
-            disneyMetadataLinks.set(tabId, disneyEntityUrl);
-        } else if (!isDisneyPageUrl(nextUrl)) {
+            disneyMetadataLinks.set(tabId, {
+                detailUrl: disneyEntityUrl,
+                pageIdentity: disneyPageIdentity(nextUrl),
+            });
+        } else if (!isDisneyPageUrl(nextUrl)
+            || !disneyMetadataLinkForCapture(tabId, nextUrl)) {
             disneyMetadataLinks.delete(tabId);
         }
     }

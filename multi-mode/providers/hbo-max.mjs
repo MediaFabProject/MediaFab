@@ -42,6 +42,60 @@ function mappedValues(data) {
     });
 }
 
+function pageData(data) {
+    const value = data?.props?.pageProps?.pageData;
+    if (value && typeof value === 'object') return value;
+    if (typeof value === 'string' && value.trimStart().startsWith('{')) {
+        try { return JSON.parse(value); } catch { return {}; }
+    }
+    return {};
+}
+
+function mappedValue(data, reference) {
+    const key = cleanText(reference);
+    if (!key) return '';
+    const mapped = data?.props?.pageProps?.mappedData;
+    return cleanText(mapped && Object.hasOwn(mapped, key) ? mapped[key] : reference);
+}
+
+function seoValue(data, propertyValue) {
+    const setting = (Array.isArray(pageData(data)?.seoSettings) ? pageData(data).seoSettings : [])
+        .find((item) => cleanText(item?.propertyValue).toLowerCase() === propertyValue.toLowerCase());
+    return mappedValue(data, setting?.values?.content);
+}
+
+function customPageRecord(data, values, normalizedShowId) {
+    if (!normalizedShowId) return null;
+    const seasons = values.find((value) => Array.isArray(value)
+        && value.some((season) => integer(season?.seasonNumber) > 0
+            && Array.isArray(season?.episodes)
+            && season.episodes.some((episode) => {
+                const episodeUrl = cleanText(episode?.episodeUrl);
+                return episodeUrl.includes(`/show/${normalizedShowId}/`)
+                    && Boolean(contentId(episodeUrl));
+            })));
+    if (!seasons) return null;
+
+    const props = data?.props?.pageProps || {};
+    const details = pageData(data);
+    const screenTitle = cleanText(props.screenName || details?.title?.value)
+        .replace(/^watch\s+/i, '')
+        .replace(/\s*\|\s*hbo\s*max\s*$/i, '');
+    const title = seoValue(data, 'og:image:alt') || screenTitle;
+    if (!title) return null;
+    const description = mappedValue(data, details?.description?.value);
+    const image = seoValue(data, 'og:image');
+    return {
+        hbomaxId: normalizedShowId,
+        type: 'series',
+        title: { short: title, full: title },
+        summary: { short: description, full: description },
+        images: image ? { 'default-wide': image } : {},
+        releaseYear: integer(seoValue(data, 'og:video:release_date')),
+        seasons,
+    };
+}
+
 function contentRecord(data, expectedShowId = '') {
     const values = mappedValues(data);
     const records = values
@@ -84,6 +138,8 @@ function contentRecord(data, expectedShowId = '') {
                 seasons,
             };
         }
+        const custom = customPageRecord(data, values, normalizedShowId);
+        if (custom) return custom;
     }
     return records[0] || {};
 }

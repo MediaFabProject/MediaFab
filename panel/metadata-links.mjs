@@ -229,11 +229,11 @@ export function createCrunchyrollDownloadMarkerCommand(outputDirectory) {
     return [
         `mkdir -p ${shellQuote(outputDirectory)}`,
         `mediafab_download_marker=$(mktemp ${shellQuote(markerTemplate)})`,
-        `trap 'rm -f -- "$mediafab_download_marker"' EXIT`,
+        `trap 'rm -f -- "$mediafab_download_marker"; [[ -z "\${mediafab_subtitle_dir:-}" ]] || rm -rf -- "$mediafab_subtitle_dir"' EXIT`,
     ].join(' && ');
 }
 
-export function createCrunchyrollMediaResolutionCommand(outputDirectory) {
+export function createCrunchyrollMediaResolutionCommand(outputDirectory, requireMarkerMatch = false) {
     const extensions = [
         '*.3gp', '*.avi', '*.flv', '*.m2ts', '*.m4v', '*.mkv', '*.mov', '*.mp4',
         '*.mpeg', '*.mpg', '*.mts', '*.ts', '*.webm', '*.wmv',
@@ -251,7 +251,9 @@ export function createCrunchyrollMediaResolutionCommand(outputDirectory) {
         `mediafab_media_files=("\${(@f)\$(${findCommand})}");`,
         'mediafab_marker_files=();',
         'for mediafab_candidate in "${mediafab_media_files[@]}"; do if [[ "${mediafab_candidate:t}" == *"${mediafab_download_marker:t}"* ]]; then mediafab_marker_files+=("$mediafab_candidate"); fi; done;',
-        'if (( ${#mediafab_marker_files[@]} == 1 )); then mediafab_media_files=("${mediafab_marker_files[1]}"); fi;',
+        requireMarkerMatch
+            ? 'if (( ${#mediafab_marker_files[@]} != 1 )); then printf \'%s\\n\' \'MediaFab note: Could not identify this job’s exact completed video for the metadata handoff.\' >&2; return 1; fi; mediafab_media_files=("${mediafab_marker_files[1]}");'
+            : 'if (( ${#mediafab_marker_files[@]} == 1 )); then mediafab_media_files=("${mediafab_marker_files[1]}"); fi;',
         'if (( ${#mediafab_media_files[@]} != 1 )); then printf \'%s\\n\' \'MediaFab note: Could not identify exactly one newly completed video for the metadata handoff.\' >&2; return 1; fi;',
         'typeset -g mediafab_media_file="${mediafab_media_files[1]}";',
         '}',

@@ -81,10 +81,28 @@ function providerFamily(value = '') {
     }
 }
 
+function disneyPageIdentity(value = '') {
+    try {
+        const parsed = new URL(value);
+        if (!/(^|\.)disneyplus\.com$/i.test(parsed.hostname)) return '';
+        return parsed.pathname.match(
+            /\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:play\/|browse\/entity-)([0-9a-f-]{36})(?:\/|$)/i,
+        )?.[1]?.toLowerCase() || '';
+    } catch {
+        return '';
+    }
+}
+
 async function captureBelongsToActiveTab(result) {
     const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (Number.isInteger(result?.tabId) && result.tabId >= 0 && Number.isInteger(activeTab?.id)) {
-        return result.tabId === activeTab.id;
+        if (result.tabId !== activeTab.id) return false;
+        if (providerFamily(result?.url) === 'disneyplus') {
+            const captureIdentity = disneyPageIdentity(result?.url);
+            const activeIdentity = disneyPageIdentity(activeTab?.url);
+            return Boolean(captureIdentity && activeIdentity && captureIdentity === activeIdentity);
+        }
+        return true;
     }
     const captureProvider = providerFamily(result?.url);
     const activeProvider = providerFamily(activeTab?.url);

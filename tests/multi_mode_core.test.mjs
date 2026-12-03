@@ -33,6 +33,7 @@ import { discoverNetflixCatalog, netflixAdapter } from '../multi-mode/providers/
 import { crunchyrollAdapter, discoverCrunchyrollCatalog } from '../multi-mode/providers/crunchyroll.mjs';
 import { disneyPlusAdapter, discoverDisneyPlusCatalog } from '../multi-mode/providers/disneyplus.mjs';
 import { discoverHBOMaxCatalog, hboMaxAdapter } from '../multi-mode/providers/hbo-max.mjs';
+import { amazonPrimeEpisodeRecords } from '../multi-mode/providers/amazon-prime.mjs';
 import { bbcIPlayerAdapter, discoverBBCIPlayerCatalog } from '../multi-mode/providers/bbc-iplayer.mjs';
 import { buildBBCIPlayerCommand } from '../multi-mode/bbc-iplayer-settings.mjs';
 import { discoverPBSKidsCatalog, pbsKidsAdapter } from '../multi-mode/providers/pbs-kids.mjs';
@@ -445,6 +446,65 @@ test('Amazon signed manifest dollar segments reach the downloader literally', ()
         },
     });
     assert.match(command, /N_m3u8DL-RE "https:\/\/example\.amazon\.pv-cdn\.net\/dm\/3\\\$0Cio/);
+});
+
+test('Amazon Prime Queue can launch a provider-confirmed episode when its sparkle arrives first', () => {
+    const gti = 'amzn1.dv.gti.ed62b583-0291-449a-bf1b-832eca11cfbc';
+    const detailUrl = 'https://www.primevideo.com/region/na/detail/0T7JO2241T55LWMCISEYPPG2WS';
+    const page = {
+        init: { preparations: { body: { btf: { state: {
+            detail: { detail: { [gti]: {
+                titleType: 'episode', episodeNumber: 1, title: 'The Swap',
+            } } },
+            self: { [gti]: {
+                link: detailUrl, compactGTI: '0T7JO2241T55LWMCISEYPPG2WS',
+                asins: ['B0DSLYGGCK'], sequenceNumber: 1,
+            } },
+            action: { btf: { [gti]: { primaryActions: [{
+                actionType: 'PLAY',
+                payload: { playback: { playbackID: gti, playbackURL: `${detailUrl}?autoplay=1` } },
+            }] } } },
+            episodeList: { cardTitleIds: [gti] },
+        } } } } },
+    };
+    const [episode] = amazonPrimeEpisodeRecords(page, 1);
+    assert.equal(episode.amazonEpisodeIdentity.status, 'resolved');
+
+    const ownership = new MultiModeCaptureOwnership(() => 1000);
+    ownership.register({
+        tabId: 31,
+        jobId: 'prime-job',
+        navigationId: 'prime-navigation',
+        pageUrl: episode.playbackUrl,
+        provider: 'amazon-prime',
+        amazonEpisodeIdentity: episode.amazonEpisodeIdentity,
+    });
+    ownership.arm(31, episode.playbackUrl);
+    ownership.recordManifest(31, {
+        type: 'DASH',
+        url: 'https://example.amazon.pv-cdn.net/programme/manifest.mpd',
+        capturedAtMs: 1000,
+    });
+    ownership.markProtected(31);
+    const ready = ownership.createReadyCapture(31, {
+        keys: [{ kid: '0011', k: '2233' }],
+        pssh: 'programme-pssh',
+    });
+    assert.equal(ready.capture.amazonEpisodeIdentity.detailUrl, detailUrl);
+    assert.doesNotThrow(() => buildQueueMediaCommand({
+        provider: 'amazon-prime',
+        playbackUrl: episode.playbackUrl,
+        detailUrl,
+        amazonEpisodeIdentity: episode.amazonEpisodeIdentity,
+        externalSubtitles: false,
+        onlyPreferredSubtitleLanguage: true,
+        preferredSubtitleLanguage: 'en',
+        useShakaPackager: true,
+        additionalArguments: '',
+        downloaderArguments: '',
+        outputDirectory: '/tmp/Prime',
+        metadata: { enabled: false },
+    }, ready.capture));
 });
 
 test('normal Disney English subtitle arguments keep only English captured playlists', () => {
@@ -2092,6 +2152,77 @@ test('HBO Max discovery recombines provider-confirmed split show identity and se
             catalog.seasons[0].episodes[0].playbackUrl,
             `https://play.hbomax.com/video/watch/${episodeId}`,
         );
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('HBO Max discovery identifies custom show pages with exact season data and tracking parameters', async () => {
+    const originalFetch = globalThis.fetch;
+    const showId = '8c11d041-6b71-4e54-8369-fdb310e063b8';
+    const episodeIds = [
+        'bb988e99-2948-4cfe-b9e0-3d41f95380bf',
+        'ce67d50b-0a2d-4856-9836-ad29f4cd5883',
+    ];
+    const seasons = [{
+        seasonId: 'b10f10d1-abb8-4276-8cef-a135939d119c',
+        seasonNumber: 1,
+        seasonNumberSlug: '',
+        numberOfEpisodes: 2,
+        episodes: episodeIds.map((id, index) => ({
+            episodeNumber: index + 1,
+            episodeUrl: `/show/${showId}/s1/e${index + 1}-episode/${id}`,
+            title: { full: index ? 'Trust Fall' : 'Pilot' },
+            images: { default: `https://img.test/${id}.jpg` },
+        })),
+    }];
+    const pageData = {
+        title: { value: 'Watch Lanterns | HBO Max' },
+        description: { value: 'idref6' },
+        seoSettings: [
+            { propertyValue: 'og:image', values: { content: 'https://img.test/lanterns-wide.jpg' } },
+            { propertyValue: 'og:image:alt', values: { content: 'idref3' } },
+            { propertyValue: 'og:video:release_date', values: { content: 'idref4' } },
+        ],
+    };
+    const page = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+        props: { pageProps: {
+            screenName: 'Watch Lanterns | HBO Max',
+            pageData: JSON.stringify(pageData),
+            mappedData: {
+                idref3: 'Lanterns',
+                idref4: '2026',
+                idref6: 'A provider-confirmed series description.',
+                seasons,
+                recommendations: {
+                    hbomaxId: '11111111-1111-4111-8111-111111111111',
+                    title: { full: 'Unrelated Recommendation' },
+                    images: { default: 'https://img.test/unrelated.jpg' },
+                },
+            },
+        } },
+    })}</script>`;
+    const requested = [];
+    globalThis.fetch = async (input) => {
+        requested.push(String(input));
+        return { ok: true, status: 200, async text() { return page; } };
+    };
+    try {
+        const catalog = await discoverHBOMaxCatalog(new URL(
+            `https://play.hbomax.com/show/${showId}?pf%5BadJourneyId%5D=journey&pf%5BadCampaignId%5D=campaign`,
+        ));
+        assert.deepEqual(requested, [`https://www.hbomax.com/show/${showId}`]);
+        assert.equal(catalog.seriesTitle, 'Lanterns');
+        assert.equal(catalog.seriesDescription, 'A provider-confirmed series description.');
+        assert.equal(catalog.seriesPosterUrl, 'https://img.test/lanterns-wide.jpg');
+        assert.equal(catalog.seriesArtworkShape, 'landscape');
+        assert.equal(catalog.seriesYear, 2026);
+        assert.equal(catalog.seriesSeasonCount, 1);
+        assert.equal(catalog.seriesEpisodeCount, 2);
+        assert.deepEqual(catalog.seasons[0].episodes.map((episode) => episode.playbackUrl), [
+            `https://play.hbomax.com/video/watch/${episodeIds[0]}`,
+            `https://play.hbomax.com/video/watch/${episodeIds[1]}`,
+        ]);
     } finally {
         globalThis.fetch = originalFetch;
     }

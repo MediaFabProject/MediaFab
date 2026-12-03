@@ -151,8 +151,11 @@ test('Disney+ reports its remembered public entity URL for metadata handoff', ()
     assert.match(content, /script\.textContent \|\| ''\)\.replace/);
     assert.match(content, /matchAll\(\/\\\/browse\\\/entity-/);
     assert.match(background, /case "DISNEY_METADATA_LINK"/);
-    assert.match(background, /disneyMetadataDetailUrl: disneyMetadataLinks\.get\(tab_id\)/);
-    assert.match(background, /else if \(!isDisneyPageUrl\(nextUrl\)\)/);
+    assert.match(background, /function disneyMetadataLinkForCapture\(tabId, tabUrl = ''\)/);
+    assert.match(background, /disneyMetadataDetailUrl: disneyMetadataLinkForCapture\(tab_id, tab_url\)/);
+    assert.match(background, /message\.provider === 'disneyplus'[\s\S]*?disneyMetadataLinks\.delete\(captureTabId\)/);
+    assert.match(panel, /providerFamily\(result\?\.url\) === 'disneyplus'/);
+    assert.match(panel, /captureIdentity === activeIdentity/);
     assert.match(background, /function preferredDisneyProtectedManifests/);
     assert.match(background, /return available\.filter\(isDisneyHlsMaster\)/);
 });
@@ -197,9 +200,10 @@ test('cached keys never make a fresh local or remote request return early', () =
 
 test('cached Max keys are rebound only to the active worker manifest before Queue dispatch', () => {
     assert.match(background, /const logPredatesCurrentMaxCapture = isArmedMax/);
+    assert.doesNotMatch(background, /if \(!isArmedMax\) \{[\s\S]*?state\.protectedResult/);
     assert.match(background, /selectMaxManifestForKeys\([\s\S]*?\.\.\.state\.manifests\.values\(\)/);
     assert.match(background, /tabId,[\s\S]*?captureId: state\.captureId[\s\S]*?capturedAtMs: Date\.now\(\)/);
-    assert.match(background, /if \(currentManifests\.length > 0\)[\s\S]*?dispatchFirstMaxSparkledCapture\(tabId, currentLog\)/);
+    assert.match(background, /if \(currentManifests\.length === 0\)[\s\S]*?dispatchFirstMaxSparkledCapture\(tabId, currentLog\)/);
 });
 
 test('individual and Queue Max captures both tolerate bumper identity rotation', () => {

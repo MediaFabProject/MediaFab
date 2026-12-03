@@ -239,6 +239,8 @@ test('Disney sidecars are attached to the newly completed media when older video
 
     const result = run(command, fixture.root);
     assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(command, /mediafab_subtitle_dir=\$\(mktemp -d/);
+    assert.match(command, /mediafab_subtitle_log="\$mediafab_subtitle_dir\//);
     assert.ok(existsSync(path.join(fixture.output, 'manifest_audit.en.srt')));
     assert.equal(existsSync(path.join(fixture.output, 'en.srt')), false);
     assert.ok(existsSync(path.join(fixture.output, 'older-download.mkv')));
