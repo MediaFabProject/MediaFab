@@ -203,6 +203,8 @@ Netflix and Paramount+ are intentionally not handled through MediaFab's
 browser-capture path. On an open supported title page, the popup adds the
 provider's backend options and a Run button that hands the public URL to the
 locally configured backend through the Companion.
+For a Netflix episode watch link, the popup selects that episode in the backend
+command. A Netflix series title page can run the complete series.
 On an open BBC iPlayer episode, the popup instead shows BBC iPlayer options and
 a Run button for the separately installed iPlayer Media and Extras Getter. A
 UK VPN connection must remain active while that getter accesses iPlayer.

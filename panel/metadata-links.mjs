@@ -138,6 +138,7 @@ function providerIdentity(pageUrl = '', amazonEpisodeDetailUrl = '') {
         [getPBSKidsEpisodeDetailLink(pageUrl), /\/videos\/watch\/[^/]+\/\d+\/[^/]+\/(\d+)(?:\/|$)/i, 'pbskids'],
         [getBBCIPlayerEpisodeDetailLink(pageUrl), /\/iplayer\/episode\/([a-z0-9]+)(?:\/|$)/i, 'bbciplayer'],
         [getNetflixTitleDetailLink(pageUrl), /\/(?:title|watch)\/(\d+)(?:\/|$)/i, 'netflix'],
+        [getMatchingPageUrl(pageUrl, new Set(['pluto.tv', 'www.pluto.tv']), /^\/(?:[a-z]{2}\/)?movies\/[0-9a-f]{24}(?:\/|$)/i), /\/movies\/([0-9a-f]{24})(?:\/|$)/i, 'pluto'],
         [getAmazonPrimeEpisodeDetailLink(amazonEpisodeDetailUrl) || getAmazonPrimeEpisodeDetailLink(pageUrl), /\/detail\/([A-Z0-9]+)(?:\/|$)/i, 'primevideo'],
     ];
     for (const [url, pattern, provider] of candidates) {

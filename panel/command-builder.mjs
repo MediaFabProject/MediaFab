@@ -53,6 +53,16 @@ function isMaxPage(value) {
     }
 }
 
+function isPlutoStitchedDashManifest(value) {
+    try {
+        const url = new URL(value);
+        return /(^|\.)pluto\.tv$/i.test(url.hostname)
+            && /\/stitch\/dash\//i.test(url.pathname);
+    } catch {
+        return false;
+    }
+}
+
 function isDisneyPlusPage(value) {
     try {
         return /(^|\.)disneyplus\.com$/i.test(new URL(value).hostname);
@@ -661,6 +671,9 @@ export function buildNormalMediaCommand({
     metadataGetterConfig = { enabled: false, detailLink: '', projectFolder: '' },
     outputDirectory = null,
 }) {
+    if (metadata.isPublicMedia && isPlutoStitchedDashManifest(metadata.url)) {
+        return 'MediaFab command unavailable: Pluto DASH requires a protected capture with keys. Start playback and wait for the DRM sparkle before running it.';
+    }
     const quoteChar = useSingleQuotes ? "'" : '"';
     const safeQuoteChar = useSingleQuotes ? '"' : "'";
     const headerString = formatHeaders(metadata.headers, '-H', quoteChar, safeQuoteChar);
@@ -691,6 +704,12 @@ export function buildNormalMediaCommand({
             .trim();
         commandArgs = `${commandArgs} -ds all`.trim();
     }
+    const plutoStitchedDash = isPlutoStitchedDashManifest(metadata.url);
+    if (plutoStitchedDash && /(?:^|\s)(?:-sv|--select-video)(?:\s+|=)(?:'|")?res=/i.test(commandArgs)) {
+        // Pluto's stitched movie MPDs can top out below the popup's exact-width
+        // preset. Selecting no video otherwise produces an audio-only MKV.
+        commandArgs = useBestAvailableHlsVideoSelector(commandArgs);
+    }
     const resolvedOutputDirectory = outputDirectory || getOutputDirectory(commandArgs);
     const usesResolvedMMEHandoff = metadataGetterConfig.enabled && metadataGetterType === 'mme';
     const needsResolvedMediaFile = usesResolvedMMEHandoff || isCrunchyrollPage(metadata.pageUrl);
@@ -712,7 +731,7 @@ export function buildNormalMediaCommand({
         quoteCommandValue(metadata.url, useSingleQuotes),
         headerString,
         keyString,
-        !metadata.isPublicMedia && isMaxPage(metadata.pageUrl)
+        !metadata.isPublicMedia && (isMaxPage(metadata.pageUrl) || plutoStitchedDash)
             ? '--decryption-engine MP4DECRYPT'
             : (!metadata.isPublicMedia && useShakaPackager ? '--use-shaka-packager' : ''),
         temporarySaveNameArgument,

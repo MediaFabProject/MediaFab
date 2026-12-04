@@ -30,6 +30,7 @@ import {
 } from '../multi-mode/capture-state.mjs';
 import { discoverProviderCatalog, getRegisteredProviderIds } from '../multi-mode/providers/registry.mjs';
 import { discoverNetflixCatalog, netflixAdapter } from '../multi-mode/providers/netflix.mjs';
+import { buildNetflixNormalArguments } from '../multi-mode/netflix-settings.mjs';
 import { crunchyrollAdapter, discoverCrunchyrollCatalog } from '../multi-mode/providers/crunchyroll.mjs';
 import { disneyPlusAdapter, discoverDisneyPlusCatalog } from '../multi-mode/providers/disneyplus.mjs';
 import { discoverHBOMaxCatalog, hboMaxAdapter } from '../multi-mode/providers/hbo-max.mjs';
@@ -1104,6 +1105,54 @@ test('shared normal builder preserves the public HLS fallback behavior', () => {
     assert.match(command, /-M format=mkv --no-log -sa best -ss all -sv best/);
 });
 
+test('Pluto stitched DASH keeps the best available video and uses MP4Decrypt for protected audio', () => {
+    const manifestUrl = 'https://ipv4.pluto.tv/api/tn/video/playout/v2/stitch/dash/episode/example/main.mpd';
+    const publicCapture = buildNormalMediaCommand({
+        metadata: {
+            url: manifestUrl,
+            pageUrl: 'https://pluto.tv/us/movies/example/',
+            headers: {},
+            subtitles: [],
+            isPublicMedia: true,
+        },
+        metadataGetterConfig: { enabled: false },
+    });
+    assert.match(publicCapture, /^MediaFab command unavailable: Pluto DASH requires a protected capture with keys/);
+
+    const normal = buildNormalMediaCommand({
+        metadata: {
+            url: manifestUrl,
+            pageUrl: 'https://pluto.tv/on-demand/movies/example',
+            headers: {},
+            subtitles: [],
+            isPublicMedia: false,
+        },
+        keyString: '--key aa:bb',
+        useShakaPackager: true,
+        additionalArguments: '-M format=mkv -sv res="1920*":for=best -sa best',
+        metadataGetterConfig: { enabled: false },
+    });
+    assert.match(normal, /--decryption-engine MP4DECRYPT/);
+    assert.match(normal, /-sa best -sv best/);
+    assert.doesNotMatch(normal, /--use-shaka-packager|res="1920\*"/);
+
+    const queue = buildQueueMediaCommand({
+        provider: 'manual',
+        playbackUrl: 'https://pluto.tv/on-demand/movies/example',
+        outputDirectory: '/tmp/Pluto',
+        downloaderArguments: ['-M', 'format=mkv', '-sv', 'res="1920*":for=best'],
+        externalSubtitles: false,
+        useShakaPackager: true,
+        metadata: { enabled: false },
+    }, {
+        manifest: { type: 'DASH', url: manifestUrl, headers: {} },
+        keys: [{ kid: 'aa', k: 'bb' }],
+    });
+    assert.match(queue, /--decryption-engine MP4DECRYPT/);
+    assert.match(queue, /-sv best/);
+    assert.doesNotMatch(queue, /--use-shaka-packager|res="1920\*"/);
+});
+
 test('argument preview includes generated and explicitly supplied options', () => {
     const preview = formatDownloaderArgumentPreview({
         ...DEFAULT_MULTI_MODE_SETTINGS,
@@ -1643,6 +1692,17 @@ test('Netflix completed catalogues preserve exact IDs, playback URLs, descriptio
             backendId: 'netflix',
             selected: true,
         });
+    });
+});
+
+test('Netflix normal Run selects only the episode confirmed for the open watch link', async () => {
+    const fixture = netflixPartialCatalogFixture({ total: 6 });
+    await withNetflixMemberFixture(fixture, async () => {
+        const catalog = await discoverNetflixCatalog(new URL(`https://www.netflix.com/watch/${fixture.ids[0]}`));
+        const args = buildNetflixNormalArguments({ quality: '1080', wanted: 'S02' }, catalog.selectedEpisode);
+        assert.equal(args[args.indexOf('--wanted') + 1], 'S01E01');
+        assert.equal(args.includes('--latest-episode'), false);
+        assert.equal(buildNetflixNormalArguments({ quality: '1080' }, null).includes('--wanted'), false);
     });
 });
 

@@ -209,6 +209,27 @@
             </div>
         </section>
 
+        <section class="card" id="pluto-normal-card" data-collapsible-section="pluto-detected" hidden>
+            <div class="card-heading">
+                <div><p class="eyebrow">Pluto TV Movie Detected</p><h2>Download Route</h2></div>
+                <div class="heading-actions">
+                    <label class="check-control" for="pluto-normal-use-unshackle">
+                        <input type="checkbox" id="pluto-normal-use-unshackle">
+                        <span>Use Unshackle</span>
+                    </label>
+                    <button type="button" class="collapse-toggle secondary" aria-expanded="true">Hide</button>
+                </div>
+            </div>
+            <div class="card-content">
+                <p id="pluto-normal-browser-note" class="card-description">Browser capture is selected. Captured media and its runnable command appear below.</p>
+                <div id="pluto-normal-backend-fields" hidden>
+                    <p class="card-description">Uses your locally configured Unshackle PLUTO service. Completed movies go through Media Metadata and Extras Getter’s normal handoff for folders and artwork.</p>
+                    <div class="button-row"><button type="button" id="pluto-normal-run">Run</button></div>
+                    <p id="pluto-normal-status" class="handoff-status" role="status"></p>
+                </div>
+            </div>
+        </section>
+
         <section class="card" id="netflix-normal-card" data-collapsible-section="netflix-detected" hidden>
             <div class="card-heading">
                 <div><p class="eyebrow">External Backend</p><h2>NF Detected</h2></div>

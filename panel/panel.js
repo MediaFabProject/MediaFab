@@ -21,6 +21,7 @@ import {
 } from "../multi-mode/paramountplus-settings.mjs";
 import {
     buildNetflixArguments,
+    buildNetflixNormalArguments,
     buildNetflixServiceArguments,
     getNetflixPageTitle,
     isNetflixPage,
@@ -28,6 +29,7 @@ import {
     normalizeNetflixSettings,
 } from "../multi-mode/netflix-settings.mjs";
 import { discoverNetflixCatalog } from "../multi-mode/providers/netflix.mjs";
+import { getPlutoMovieTitle, isPlutoMoviePage } from "../multi-mode/pluto-settings.mjs";
 import {
     buildHBOMaxArguments,
     getHBOMaxPageTitle,
@@ -56,11 +58,15 @@ let paramountPlusSettings = normalizeParamountPlusSettings();
 let activeNetflixUrl = '';
 let activeNetflixTitle = '';
 let activeNetflixEpisode = null;
+let activeNetflixMediaKind = '';
 let netflixSettings = normalizeNetflixSettings();
 let activeHBOMaxUrl = '';
 let activeHBOMaxTitle = '';
 let activeHBOMaxMetadataUrl = '';
 let hboMaxSettings = normalizeHBOMaxSettings();
+let activePlutoUrl = '';
+let activePlutoTitle = '';
+let plutoUseUnshackle = false;
 let bbcIPlayerSettings = normalizeBBCIPlayerSettings();
 let activeBBCIPlayerUrl = '';
 let activeBBCIPlayerTitle = '';
@@ -525,6 +531,81 @@ async function runHBOMaxNormal() {
     }
 }
 
+function updatePlutoNormalPresentation() {
+    const active = Boolean(activePlutoUrl);
+    const useUnshackle = active && plutoUseUnshackle;
+    document.getElementById('pluto-normal-card').hidden = !active;
+    document.getElementById('pluto-normal-use-unshackle').checked = plutoUseUnshackle;
+    document.getElementById('pluto-normal-browser-note').hidden = useUnshackle;
+    document.getElementById('pluto-normal-backend-fields').hidden = !useUnshackle;
+    for (const id of ['wvd', 'remote', 'command-options', 'captured-media-card']) {
+        if (active) document.getElementById(id).hidden = useUnshackle;
+    }
+}
+
+async function refreshPlutoNormalMode() {
+    let activeTab = {};
+    try { [activeTab = {}] = await chrome.tabs.query({ active: true, currentWindow: true }); }
+    catch { activeTab = {}; }
+    activePlutoUrl = isPlutoMoviePage(activeTab.url || '') ? activeTab.url : '';
+    activePlutoTitle = activePlutoUrl ? getPlutoMovieTitle(activePlutoUrl, activeTab.title || '') : '';
+    updatePlutoNormalPresentation();
+    if (activePlutoUrl && plutoUseUnshackle && metadata_getter_type.value !== 'mme') {
+        metadata_getter_type.value = 'mme';
+        await SettingsManager.saveSelectedMetadataGetter('mme');
+        await loadSelectedMetadataGetterConfig();
+    }
+    await refreshPlutoNormalStatus();
+}
+
+async function refreshPlutoNormalStatus(message = '', warning = false) {
+    const status = document.getElementById('pluto-normal-status');
+    const button = document.getElementById('pluto-normal-run');
+    const config = currentMediaFabCompanionConfig();
+    let error = !config.enabled ? 'Enable the Companion below.' : mediaFabCompanionValidationMessage(config);
+    const mme = currentMetadataGetterConfig();
+    if (!error && (!mme.enabled || metadata_getter_type.value !== 'mme')) {
+        error = 'Enable Media Metadata and Extras Getter for the normal Pluto movie handoff.';
+    }
+    if (!error && !mme.projectFolder.startsWith('/')) {
+        error = 'Enter Media Metadata and Extras Getter’s absolute project-folder path.';
+    }
+    status.className = `handoff-status${error || warning ? ' is-warning' : ' is-ready'}`;
+    status.textContent = message || error || '';
+    button.disabled = Boolean(error) || !activePlutoUrl || !plutoUseUnshackle;
+}
+
+async function runPlutoNormal() {
+    const button = document.getElementById('pluto-normal-run');
+    button.disabled = true;
+    button.textContent = 'Starting…';
+    try {
+        const companionConfig = currentMediaFabCompanionConfig();
+        const metadata = currentMetadataGetterConfig();
+        if (!metadata.enabled || metadata_getter_type.value !== 'mme' || !metadata.projectFolder.startsWith('/')) {
+            throw new Error('Enable and configure Media Metadata and Extras Getter first.');
+        }
+        const job = {
+            provider: 'pluto', backendId: 'pluto', executionMode: 'external-backend',
+            seriesTitle: activePlutoTitle || getPlutoMovieTitle(activePlutoUrl),
+            sourceUrl: activePlutoUrl, metadataDetailUrl: activePlutoUrl,
+            outputDirectory: companionConfig.destination,
+            backendArguments: [], backendServiceArguments: [],
+            metadata: { ...metadata, getter: 'mme' },
+        };
+        await mediafabCompanion.request('preflight_external_backends', {
+            backendIds: ['pluto'], destination: companionConfig.destination,
+            companionFolder: companionConfig.projectFolder, jobs: [job],
+        });
+        await mediafabCompanion.request('launch_external_single', {
+            userInitiated: true, companionFolder: companionConfig.projectFolder, job,
+        });
+        await refreshPlutoNormalStatus('Started Pluto TV in Terminal.');
+    } catch (error) {
+        await refreshPlutoNormalStatus(`Could not start Pluto TV — ${error.message}`, true);
+    } finally { button.textContent = 'Run'; }
+}
+
 async function refreshNetflixNormalMode() {
     let activeTab = {};
     try {
@@ -533,6 +614,7 @@ async function refreshNetflixNormalMode() {
     activeNetflixUrl = isNetflixPage(activeTab.url || '') ? activeTab.url : '';
     activeNetflixTitle = activeNetflixUrl ? getNetflixPageTitle(activeNetflixUrl, activeTab.title || '') : '';
     activeNetflixEpisode = null;
+    activeNetflixMediaKind = '';
     const active = Boolean(activeNetflixUrl);
     document.getElementById('netflix-normal-card').hidden = !active;
     document.getElementById('metadata-getter-detail-link-fields').hidden = active || Boolean(activeParamountPlusUrl);
@@ -580,6 +662,7 @@ async function refreshNetflixNormalMode() {
             activeNetflixTitle = discovered.seriesTitle;
         }
         activeNetflixEpisode = discovered?.selectedEpisode || null;
+        activeNetflixMediaKind = discovered?.mediaKind || '';
     } catch { /* Keep the page-derived fallback if Netflix withholds public metadata. */ }
     if (metadata_getter_type.value !== 'mme') {
         metadata_getter_type.value = 'mme';
@@ -596,9 +679,21 @@ async function refreshNetflixNormalStatus(message = '', warning = false) {
     let error = !config.enabled ? 'Enable the Companion below.' : mediaFabCompanionValidationMessage(config);
     const mme = currentMetadataGetterConfig();
     if (!error && mme.enabled && !mme.projectFolder.startsWith('/')) error = 'Enter Media Metadata and Extras Getter’s absolute project-folder path.';
+    if (!error) error = netflixNormalSelectionError();
     status.className = `handoff-status${error || warning ? ' is-warning' : ' is-ready'}`;
     status.textContent = message || error || '';
     button.disabled = Boolean(error) || !activeNetflixUrl;
+    document.getElementById('netflix-normal-preview').textContent = [
+        ...buildNetflixNormalArguments(netflixSettings, activeNetflixEpisode),
+        'NF', ...buildNetflixServiceArguments(netflixSettings),
+    ].join(' ');
+}
+
+function netflixNormalSelectionError() {
+    if (!activeNetflixUrl) return '';
+    if (!/^\/watch\/\d+(?:\/|$)/i.test(new URL(activeNetflixUrl).pathname)) return '';
+    if (activeNetflixEpisode || activeNetflixMediaKind === 'movie') return '';
+    return 'Could not verify this Netflix watch link as an exact episode or movie. Refresh the page and try again.';
 }
 
 async function runNetflixNormal() {
@@ -606,6 +701,8 @@ async function runNetflixNormal() {
     button.disabled = true;
     button.textContent = 'Starting…';
     try {
+        const selectionError = netflixNormalSelectionError();
+        if (selectionError) throw new Error(selectionError);
         const companionConfig = currentMediaFabCompanionConfig();
         const metadata = currentMetadataGetterConfig();
         const netflixSeriesTitle = activeNetflixTitle || getNetflixPageTitle(activeNetflixUrl);
@@ -621,7 +718,7 @@ async function runNetflixNormal() {
             provider: 'netflix', backendId: 'netflix', executionMode: 'external-backend',
             seriesTitle: netflixDisplayTitle,
             sourceUrl: activeNetflixUrl, outputDirectory: companionConfig.destination,
-            backendArguments: buildNetflixArguments({ ...netflixSettings, wanted: '', latestEpisode: false }),
+            backendArguments: buildNetflixNormalArguments(netflixSettings, activeNetflixEpisode),
             backendServiceArguments: buildNetflixServiceArguments(netflixSettings),
             metadata: { ...metadata, getter: 'mme' },
         };
@@ -780,12 +877,14 @@ async function saveSelectedMetadataGetterConfigAndRefresh() {
     await refreshMetadataGetterStatus();
     await refreshGeneratedCommands();
     await refreshParamountPlusNormalStatus();
+    await refreshPlutoNormalStatus();
 }
 
 metadata_getter_type.addEventListener('change', async () => {
     await SettingsManager.saveSelectedMetadataGetter(metadata_getter_type.value);
     await loadSelectedMetadataGetterConfig();
     await refreshGeneratedCommands();
+    await refreshPlutoNormalStatus();
 });
 metadata_getter_enabled.addEventListener('change', saveSelectedMetadataGetterConfigAndRefresh);
 metadata_getter_detail_link.addEventListener('input', saveSelectedMetadataGetterConfigAndRefresh);
@@ -871,6 +970,7 @@ function refreshNormalCompanionRunButtons() {
 
 function mediaTitleFromBrowserTab(tabTitle = '') {
     const cleaned = String(tabTitle || '')
+        .replace(/\s+for Free Online\s*\|\s*Pluto TV\s*$/i, '')
         .replace(/\s*(?:\||[-–—])\s*Watch on Crunchyroll\s*$/i, '')
         .replace(/\s*(?:\||[-–—])\s*(?:HBO\s+)?Max\s*$/i, '')
         .replace(/\s*(?:\||[-–—])\s*Disney\+\s*$/i, '')
@@ -958,6 +1058,7 @@ async function saveMediaFabCompanionConfigAndRefresh() {
     refreshMediaFabCompanionStatus();
     await refreshParamountPlusNormalStatus();
     await refreshBBCIPlayerNormalStatus();
+    await refreshPlutoNormalStatus();
 }
 
 mediafab_companion_enabled.addEventListener('change', saveMediaFabCompanionConfigAndRefresh);
@@ -1593,6 +1694,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     paramountPlusSettings = normalizeParamountPlusSettings(await SettingsManager.getParamountPlusSettings());
     netflixSettings = normalizeNetflixSettings(await SettingsManager.getNetflixSettings());
     hboMaxSettings = normalizeHBOMaxSettings(await SettingsManager.getHBOMaxSettings());
+    plutoUseUnshackle = await SettingsManager.getPlutoUseUnshackle();
     bbcIPlayerSettings = normalizeBBCIPlayerSettings(await SettingsManager.getBBCIPlayerSettings());
     mountBBCIPlayerSettings(
         document.getElementById('bbc-iplayer-normal-settings-fields'),
@@ -1618,11 +1720,8 @@ document.addEventListener('DOMContentLoaded', async function () {
         netflixSettings,
         async (next) => {
             netflixSettings = normalizeNetflixSettings(next);
-            document.getElementById('netflix-normal-preview').textContent = [
-                ...buildNetflixArguments({ ...netflixSettings, wanted: '', latestEpisode: false }),
-                'NF', ...buildNetflixServiceArguments(netflixSettings),
-            ].join(' ');
             await SettingsManager.saveNetflixSettings(netflixSettings);
+            await refreshNetflixNormalStatus();
         },
         { hiddenKeys: ['wanted', 'latestEpisode'] },
     );
@@ -1644,8 +1743,14 @@ document.addEventListener('DOMContentLoaded', async function () {
         await refreshHBOMaxNormalStatus();
     });
     document.getElementById('hbo-max-normal-run').addEventListener('click', runHBOMaxNormal);
+    document.getElementById('pluto-normal-use-unshackle').addEventListener('change', async (event) => {
+        plutoUseUnshackle = event.target.checked;
+        await SettingsManager.savePlutoUseUnshackle(plutoUseUnshackle);
+        await refreshPlutoNormalMode();
+    });
+    document.getElementById('pluto-normal-run').addEventListener('click', runPlutoNormal);
     document.getElementById('netflix-normal-preview').textContent = [
-        ...buildNetflixArguments({ ...netflixSettings, wanted: '', latestEpisode: false }),
+        ...buildNetflixNormalArguments(netflixSettings, activeNetflixEpisode),
         'NF', ...buildNetflixServiceArguments(netflixSettings),
     ].join(' ');
     document.getElementById('netflix-normal-run').addEventListener('click', runNetflixNormal);
@@ -1654,6 +1759,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     await refreshParamountPlusNormalMode();
     await refreshNetflixNormalMode();
     await refreshHBOMaxNormalMode();
+    await refreshPlutoNormalMode();
     await refreshBBCIPlayerNormalMode();
     SettingsManager.setSelectedDeviceType(await SettingsManager.getSelectedDeviceType());
     await DeviceManager.loadSetAllWidevineDevices();

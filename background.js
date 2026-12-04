@@ -754,6 +754,16 @@ function isMaxProtectedManifest(pageUrl, manifestUrl) {
     return isMaxPageUrl(pageUrl) && isMaxMediaManifestUrl(manifestUrl);
 }
 
+function isPlutoStitchedDashManifestUrl(value) {
+    try {
+        const url = new URL(value);
+        return /(^|\.)pluto\.tv$/i.test(url.hostname)
+            && /\/stitch\/dash\//i.test(url.pathname);
+    } catch {
+        return false;
+    }
+}
+
 function inspectMaxDashUrl(url) {
     if (!maxDashInspections.has(url)) {
         maxDashInspections.set(url, (async () => {
@@ -932,6 +942,9 @@ async function recoverJwPlayerMaster(tabUrl, mediaId, headers, tabId = -1) {
 }
 
 function queuePublicManifest(tabUrl, manifest, tabId = -1) {
+    // Pluto's stitched DASH manifests can carry CENC tracks. A manifest alone
+    // is not evidence that the media can be downloaded without captured keys.
+    if (isPlutoStitchedDashManifestUrl(manifest.url)) return;
     if (!tabUrl || !manifest?.url) {
         return;
     }
@@ -1058,6 +1071,7 @@ function observeManifestRequest(details) {
             capturedAtMs: Date.now(),
         };
         const isMaxProtected = isMaxProtectedManifest(owner.tabUrl, manifest.url);
+        const isPlutoDash = isPlutoStitchedDashManifestUrl(manifest.url);
         if (isMaxProtected) {
             // This provider DASH wrapper can arrive before, or without, a
             // fresh EME message. They must never become public no-key commands.
@@ -1068,10 +1082,14 @@ function observeManifestRequest(details) {
             addManifest(owner.tabUrl, manifest);
             Object.assign(manifest, await inspectMaxDashUrl(manifest.url) || {});
         }
+        if (isPlutoDash) {
+            markPageProtected(owner.tabUrl);
+            markMultiModeProtected(owner.tabId);
+        }
         addManifest(owner.tabUrl, manifest);
         if (manifest.captureId) recordProviderCaptureStage(owner.tabId, 'manifest-observed');
         await reconcileLateManifestWithProtectedLogs(owner.tabId, owner.tabUrl);
-        if (!isMaxProtected) {
+        if (!isMaxProtected && !isPlutoDash) {
             queuePublicManifest(owner.tabUrl, manifest, owner.tabId);
         }
         recordMultiModeManifest(owner.tabId, manifest);
@@ -1829,16 +1847,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     maxAudioTracks: Array.isArray(parsed.maxAudioTracks) ? parsed.maxAudioTracks : [],
                 };
                 const isMaxProtected = isMaxProtectedManifest(tab_url, element.url);
+                const isPlutoDash = isPlutoStitchedDashManifestUrl(element.url);
                 if (isMaxProtected) {
                     markPageProtected(tab_url);
                     markMultiModeProtected(tab_id);
                     addManifest(tab_url, element);
                     Object.assign(element, await inspectMaxDashUrl(element.url) || {});
                 }
+                if (isPlutoDash) {
+                    markPageProtected(tab_url);
+                    markMultiModeProtected(tab_id);
+                }
                 addManifest(tab_url, element);
                 if (element.captureId) recordProviderCaptureStage(tab_id, 'manifest-observed');
                 await reconcileLateManifestWithProtectedLogs(tab_id, tab_url);
-                if (!isMaxProtected) {
+                if (!isMaxProtected && !isPlutoDash) {
                     queuePublicManifest(tab_url, element, tab_id);
                 }
                 recordMultiModeManifest(tab_id, element);

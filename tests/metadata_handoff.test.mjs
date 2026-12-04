@@ -8,6 +8,7 @@ import {
     createCrunchyrollMediaResolutionCommand,
     createCrunchyrollTemporarySaveNameArgument,
     createProviderIdentitySaveNameArgument,
+    getMMEProviderIdentity,
     getCrunchyrollDetailLink,
     getDisneyPlusEpisodeDetailLink,
     getDisneyPlusMetadataLink,
@@ -22,6 +23,15 @@ const WATCH_URL = 'https://www.crunchyroll.com/watch/GE00362087ENUS/episode-titl
 const SERIES_URL = 'https://www.crunchyroll.com/series/GW4HM7WQ5/show-title';
 const DISNEY_EPISODE_URL = 'https://www.disneyplus.com/play/ad5f6c58-8513-4de1-8420-350ce867ffdd';
 const PBS_KIDS_EPISODE_URL = 'https://pbskids.org/videos/watch/wild-kratts-full-episodes/1385807/duck-duck-loon/2756856';
+
+test('Pluto movie handoff names the output for this exact job', () => {
+    const url = 'https://pluto.tv/us/movies/69165a814b5f5c0593b04b3e/#open';
+    assert.deepEqual(getMMEProviderIdentity(url), {
+        provider: 'pluto', id: '69165a814b5f5c0593b04b3e',
+    });
+    assert.match(createProviderIdentitySaveNameArgument(url),
+        /mediafab-pluto-69165a814b5f5c0593b04b3e-\$\{mediafab_download_marker:t\}/);
+});
 
 test('Crunchyroll watch page becomes the Media Metadata and Extras Getter detail link', () => {
     const command = createMMEHandoffCommand({

@@ -31,6 +31,19 @@ export function buildNetflixArguments(value = {}) {
     return buildParamountPlusArguments(normalizeNetflixSettings(value));
 }
 
+export function buildNetflixNormalArguments(value = {}, selectedEpisode = null) {
+    let wanted = '';
+    if (selectedEpisode) {
+        const season = Number(selectedEpisode.seasonNumber);
+        const episode = Number(selectedEpisode.episodeNumber);
+        if (!Number.isInteger(season) || season < 1 || !Number.isInteger(episode) || episode < 1) {
+            throw new Error('The selected Netflix episode has no valid season and episode number.');
+        }
+        wanted = `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+    }
+    return buildNetflixArguments({ ...value, wanted, latestEpisode: false });
+}
+
 export function buildNetflixServiceArguments(value = {}) {
     const settings = normalizeNetflixSettings(value);
     const args = [];
