@@ -205,6 +205,10 @@ provider's backend options and a Run button that hands the public URL to the
 locally configured backend through the Companion.
 For a Netflix episode watch link, the popup selects that episode in the backend
 command. A Netflix series title page can run the complete series.
+On Pluto TV movie, show, season, and episode pages, **Use Unshackle** selects
+the configured PLUTO backend. The completed files then use Media Metadata and
+Extras Getter's normal handoff for title folders, episode placement, and
+artwork available from the provider. The toggle does not apply to live TV channels.
 On an open BBC iPlayer episode, the popup instead shows BBC iPlayer options and
 a Run button for the separately installed iPlayer Media and Extras Getter. A
 UK VPN connection must remain active while that getter accesses iPlayer.

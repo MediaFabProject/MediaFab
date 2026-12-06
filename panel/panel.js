@@ -29,7 +29,7 @@ import {
     normalizeNetflixSettings,
 } from "../multi-mode/netflix-settings.mjs";
 import { discoverNetflixCatalog } from "../multi-mode/providers/netflix.mjs";
-import { getPlutoMovieTitle, isPlutoMoviePage } from "../multi-mode/pluto-settings.mjs";
+import { getPlutoPageTitle, isPlutoTitlePage, plutoBackendRequestFromPage } from "../multi-mode/pluto-settings.mjs";
 import {
     buildHBOMaxArguments,
     getHBOMaxPageTitle,
@@ -547,8 +547,8 @@ async function refreshPlutoNormalMode() {
     let activeTab = {};
     try { [activeTab = {}] = await chrome.tabs.query({ active: true, currentWindow: true }); }
     catch { activeTab = {}; }
-    activePlutoUrl = isPlutoMoviePage(activeTab.url || '') ? activeTab.url : '';
-    activePlutoTitle = activePlutoUrl ? getPlutoMovieTitle(activePlutoUrl, activeTab.title || '') : '';
+    activePlutoUrl = isPlutoTitlePage(activeTab.url || '') ? activeTab.url : '';
+    activePlutoTitle = activePlutoUrl ? getPlutoPageTitle(activePlutoUrl, activeTab.title || '') : '';
     updatePlutoNormalPresentation();
     if (activePlutoUrl && plutoUseUnshackle && metadata_getter_type.value !== 'mme') {
         metadata_getter_type.value = 'mme';
@@ -565,7 +565,7 @@ async function refreshPlutoNormalStatus(message = '', warning = false) {
     let error = !config.enabled ? 'Enable the Companion below.' : mediaFabCompanionValidationMessage(config);
     const mme = currentMetadataGetterConfig();
     if (!error && (!mme.enabled || metadata_getter_type.value !== 'mme')) {
-        error = 'Enable Media Metadata and Extras Getter for the normal Pluto movie handoff.';
+        error = 'Enable Media Metadata and Extras Getter for the normal Pluto handoff.';
     }
     if (!error && !mme.projectFolder.startsWith('/')) {
         error = 'Enter Media Metadata and Extras Getter’s absolute project-folder path.';
@@ -585,12 +585,13 @@ async function runPlutoNormal() {
         if (!metadata.enabled || metadata_getter_type.value !== 'mme' || !metadata.projectFolder.startsWith('/')) {
             throw new Error('Enable and configure Media Metadata and Extras Getter first.');
         }
+        const request = plutoBackendRequestFromPage(activePlutoUrl);
         const job = {
             provider: 'pluto', backendId: 'pluto', executionMode: 'external-backend',
-            seriesTitle: activePlutoTitle || getPlutoMovieTitle(activePlutoUrl),
-            sourceUrl: activePlutoUrl, metadataDetailUrl: activePlutoUrl,
+            seriesTitle: activePlutoTitle || getPlutoPageTitle(activePlutoUrl),
+            sourceUrl: request.sourceUrl, metadataDetailUrl: request.metadataDetailUrl,
             outputDirectory: companionConfig.destination,
-            backendArguments: [], backendServiceArguments: [],
+            backendArguments: request.backendArguments, backendServiceArguments: [],
             metadata: { ...metadata, getter: 'mme' },
         };
         await mediafabCompanion.request('preflight_external_backends', {
