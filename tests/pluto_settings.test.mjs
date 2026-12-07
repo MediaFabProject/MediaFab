@@ -16,4 +16,9 @@ test('Pluto toggle appears for on-demand movies, shows, seasons and episodes', (
         metadataDetailUrl: 'https://pluto.tv/us/shows/the-andy-griffith-show/season/2/',
         backendArguments: ['--wanted', 'S02'],
     });
+    assert.deepEqual(plutoBackendRequestFromPage('https://pluto.tv/us/movies/64da68dea5aa6e0013b01b6f/#open'), {
+        sourceUrl: 'https://pluto.tv/us/movies/64da68dea5aa6e0013b01b6f/',
+        metadataDetailUrl: 'https://pluto.tv/us/movies/64da68dea5aa6e0013b01b6f/',
+        backendArguments: [],
+    });
 });

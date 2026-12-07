@@ -24,6 +24,10 @@ export function getPlutoPageTitle(value, documentTitle = '') {
 export function plutoBackendRequestFromPage(value) {
     if (!isPlutoTitlePage(value)) throw new Error('Open a Pluto TV movie, show, season, or episode page.');
     const url = new URL(value);
+    // Pluto's #open fragment is browser UI state. The remote service treats it
+    // as part of the title identifier and returns no titles.
+    url.hash = '';
+    url.search = '';
     const season = url.pathname.match(/^(\/(?:[a-z]{2}\/)?shows\/[^/]+)\/season\/(\d+)\/?$/i);
     if (!season) return { sourceUrl: url.href, metadataDetailUrl: url.href, backendArguments: [] };
     return {
