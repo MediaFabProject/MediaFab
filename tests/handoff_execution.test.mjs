@@ -211,6 +211,27 @@ test('Queue preserves PBS KIDS identity in its immediate exact-file handoff', ()
     assert.match(created[0], /^mediafab-pbskids-2756856-/);
 });
 
+test('Disney browse pages hand off their own video when another job finishes in the same folder', () => {
+    const fixture = createAuditFixture();
+    const detailUrl = 'https://www.disneyplus.com/browse/entity-fbac23ec-6c2e-43f5-9250-51e64745324d';
+    writeFileSync(fixture.downloader, readFileSync(fixture.downloader, 'utf8')
+        + '\nprintf other > "$save_dir/another-job.mkv"\n');
+    const command = buildNormalMediaCommand({
+        metadata: { url: 'https://cdn.example.test/manifest.mpd', headers: {}, subtitles: [], isPublicMedia: true, pageUrl: detailUrl },
+        executableName: fixture.downloader,
+        additionalArguments: `-M format=mkv --save-dir '${fixture.output}'`,
+        metadataGetterType: 'mme',
+        metadataGetterConfig: { enabled: true, detailLink: detailUrl, projectFolder: fixture.mme },
+        outputDirectory: fixture.output,
+    });
+    const result = run(command, fixture.root);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const [args] = handoffCalls(fixture.root);
+    const mediaPath = args[args.indexOf('--media-folder') + 1];
+    assert.match(path.basename(mediaPath), /^mediafab-disneyplus-fbac23ec-6c2e-43f5-9250-51e64745324d-/);
+    assert.ok(existsSync(path.join(fixture.output, 'another-job.mkv')));
+});
+
 test('Disney sidecars are attached to the newly completed media when older videos exist', () => {
     const fixture = createAuditFixture();
     const detailUrl = 'https://www.disneyplus.com/browse/entity/example';

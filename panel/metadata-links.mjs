@@ -43,6 +43,12 @@ export function getDisneyPlusEpisodeDetailLink(pageUrl) {
 }
 
 export function getDisneyPlusMetadataLink(pageUrl) {
+    const entityUrl = getMatchingPageUrl(
+        pageUrl,
+        new Set(['disneyplus.com', 'www.disneyplus.com']),
+        /(?:^|\/)browse\/entity-[0-9a-f-]{36}(?:\/|$)/i,
+    );
+    if (entityUrl) return entityUrl;
     const playUrl = getDisneyPlusEpisodeDetailLink(pageUrl);
     if (!playUrl) return '';
     const id = new URL(playUrl).pathname.match(/\/play\/([0-9a-f-]+)(?:\/|$)/i)?.[1];
@@ -132,7 +138,7 @@ export function createCrunchyrollTemporarySaveNameArgument(pageUrl, additionalAr
 function providerIdentity(pageUrl = '', amazonEpisodeDetailUrl = '') {
     const candidates = [
         [getCrunchyrollDetailLink(pageUrl), /\/watch\/([A-Z0-9]+)(?:\/|$)/i, 'crunchyroll'],
-        [getDisneyPlusEpisodeDetailLink(pageUrl), /\/play\/([0-9a-f-]+)(?:\/|$)/i, 'disneyplus'],
+        [getDisneyPlusMetadataLink(pageUrl), /\/browse\/entity-([0-9a-f-]+)(?:\/|$)/i, 'disneyplus'],
         [getMaxEpisodeDetailLink(pageUrl), /\/video\/watch\/([0-9a-f-]+)(?:\/|$)/i, 'max'],
         [getParamountPlusEpisodeDetailLink(pageUrl), /\/(?:shows|movies)\/video\/([^/]+)(?:\/|$)/i, 'paramountplus'],
         [getPBSKidsEpisodeDetailLink(pageUrl), /\/videos\/watch\/[^/]+\/\d+\/[^/]+\/(\d+)(?:\/|$)/i, 'pbskids'],
